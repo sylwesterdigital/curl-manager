@@ -38,6 +38,8 @@ func runSelfTest() throws {
                 "curl -C 100 https://example.org/x", "curl 'https://example.org/x"] {
         try rejects(bad, folder: folder)
     }
+    try check(LegacyRecovery.candidate("example.org/a file.zip")?.absoluteString == "https://example.org/a%20file.zip", "Legacy URL reconstruction")
+    try check(LegacyRecovery.candidate("user@example.org/a") == nil, "Unsafe legacy host accepted")
     let progress = " 41 100M 41 41.0M 0 0 12.3M 0 0:00:08 0:00:03 0:00:05 12.3M"
     let m = CurlMeter.parse(progress)
     try check(m?.percent == 41 && m?.received == "41.0M" && m?.left == "0:00:05" && m?.averageDownload == "12.3M", "Progress parsing")
@@ -157,6 +159,55 @@ func runIntegrationTest(base: String) throws {
     try wait("legacy move and resume") { recovered.jobs.first?.status == .completed }
     let recoveredBytes = try Data(contentsOf: movedFolder.appendingPathComponent("legacy.bin"))
     try check(recoveredBytes == expected && !fm.fileExists(atPath: legacyFile.path), "Legacy migration lost bytes")
+    // Simulate an older record without any Keychain entry. Relocate first,
+    // then verify the exact prefix with an HTTP Range request on loopback.
+    let autoFile = folder.appendingPathComponent("auto-legacy.bin")
+    try Data(expected.prefix(32768)).write(to: autoFile)
+    var auto = Transfer(id: UUID(), group: legacySpec.group, source: legacySpec.sourceLabel,
+                        path: autoFile.path, created: Date(), status: .stopped)
+    auto.diskBytes = 32768
+    let wrongFile = folder.appendingPathComponent("mismatch.bin")
+    let wrongBytes = Data(repeating: 255, count: 32768)
+    try wrongBytes.write(to: wrongFile)
+    var wrong = Transfer(id: UUID(), group: legacySpec.group, source: legacySpec.sourceLabel,
+                         path: wrongFile.path, created: Date(), status: .stopped)
+    wrong.diskBytes = 32768
+    let automaticHistory = history.deletingLastPathComponent().appendingPathComponent("automatic.json")
+    try JSONEncoder().encode([auto, wrong]).write(to: automaticHistory)
+    let automatic = TransferStore(historyOverride: automaticHistory, directoryOverride: folder, commandVault: vault,
+                                  legacyResolver: { transfer in
+        try LegacyRecovery.verify(url: URL(string: base + "/fixture.bin")!,
+                                  partial: URL(fileURLWithPath: transfer.path), allowHTTP: true)
+    })
+    automatic.move(auto.id, to: movedFolder)
+    try wait("automatic verified move and resume") { automatic.jobs.first(where: { $0.id == auto.id })?.status == .completed }
+    let autoBytes = try Data(contentsOf: movedFolder.appendingPathComponent("auto-legacy.bin"))
+    try check(autoBytes == expected && !fm.fileExists(atPath: autoFile.path), "Automatic recovery did not preserve bytes")
+    let autoCommand = try vault.load(auto.id)
+    try check(autoCommand?.arguments.contains("If-Range: \"curl-manager-fixture-v1\"") == true, "Recovered validator was not retained")
+    automatic.move(wrong.id, to: movedFolder)
+    try wait("mismatched source rejected after relocation") { automatic.jobs.first(where: { $0.id == wrong.id })?.needsSource == true && automatic.activeCount == 0 }
+    let mismatchAfterMove = try Data(contentsOf: movedFolder.appendingPathComponent("mismatch.bin"))
+    try check(mismatchAfterMove == wrongBytes && !fm.fileExists(atPath: wrongFile.path), "Failed recovery did not preserve moved bytes")
+    try check(!automatic.canRetry(wrong.id), "Mismatched source was attached")
+    // Replay a journal after a verified copy was published but before history
+    // committed. The original is deleted only after both copies compare equal.
+    let replayOriginal = folder.appendingPathComponent("replay.bin")
+    let replayTarget = movedFolder.appendingPathComponent("replay.bin")
+    let replayData = Data(expected.prefix(16384))
+    try replayData.write(to: replayOriginal)
+    try replayData.write(to: replayTarget)
+    var replay = Transfer(id: UUID(), group: legacySpec.group, source: legacySpec.sourceLabel,
+                          path: replayOriginal.path, created: Date(), status: .stopped)
+    replay.diskBytes = 16384
+    replay.pendingMove = MoveIntent(source: replayOriginal.path, destination: replayTarget.path, volumeUUID: nil, resume: false)
+    let replayHistory = history.deletingLastPathComponent().appendingPathComponent("replay.json")
+    try JSONEncoder().encode([replay]).write(to: replayHistory)
+    let replayStore = TransferStore(historyOverride: replayHistory, directoryOverride: folder, commandVault: vault)
+    replayStore.recoverPendingMoves()
+    try wait("interrupted relocation replay") { replayStore.jobs.first?.path == replayTarget.path && replayStore.jobs.first?.pendingMove == nil && !replayStore.isMigrating }
+    let replayBytes = try Data(contentsOf: replayTarget)
+    try check(replayBytes == replayData && !fm.fileExists(atPath: replayOriginal.path), "Journal replay lost partial bytes")
     // The update checkpoint contains IDs only, and restarts exactly the active
     // transfer with its existing partial file on the next launch.
     try saved.add("curl --noproxy '*' --limit-rate 64k -o checkpoint.bin '\(base)/fixture.bin'", in: folder, verbose: false)

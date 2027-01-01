@@ -138,6 +138,7 @@ struct TransferRow: View {
     @State private var confirmingRestart = false
     @State private var moveFolder: URL? = nil
     @State private var confirmingMove = false
+    @State private var moveAndResume = true
     @State private var recovering = false
     @State private var recoveryMoves = false
     @State private var recoveryRestarts = false
@@ -179,6 +180,7 @@ struct TransferRow: View {
     }
     private var fullTotal: Double? {
         if job.status == .completed { return Double(job.diskBytes) }
+        if let exact = job.expectedBytes { return Double(exact) }
         guard let total = remainingTotal else { return nil }
         if job.resumed && job.resumeOffset == nil { return nil }
         let size = total + Double(job.resumeOffset ?? 0)
@@ -195,7 +197,7 @@ struct TransferRow: View {
     private var percentage: String {
         if job.status == .completed { return "100%" }
         guard let value = fraction else { return "—" }
-        return (job.resumed ? "~" : "") + "\(Int(value * 100))%"
+        return (job.resumed && job.expectedBytes == nil ? "~" : "") + "\(Int(value * 100))%"
     }
     private var totalText: String {
         guard let total = fullTotal else { return "?" }
@@ -206,17 +208,13 @@ struct TransferRow: View {
         return job.status == .stopped || job.status == .interrupted ? "Paused" : job.status.label
     }
     private func resume(move: Bool) {
-        if !store.restoreCommand(job.id) {
-            recoveryMoves = move; recoveryRestarts = false; recovering = true
-        } else if move {
-            pickMove()
-        } else {
-            store.retry(job.id, resume: true)
-        }
+        if job.pendingMove != nil { store.retryPendingMove(job.id) }
+        else if move { pickMove(resume: true) }
+        else { store.resume(job.id) }
     }
-    private func pickMove() {
+    private func pickMove(resume: Bool = true) {
         if let chosen = chooseFolder(store.directory) {
-            moveFolder = chosen; confirmingMove = true
+            moveFolder = chosen; moveAndResume = resume; confirmingMove = true
         }
     }
     private func stat(_ title: String, _ value: String) -> some View {
@@ -224,6 +222,35 @@ struct TransferRow: View {
             Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
             Text(value).font(.system(size: 11, design: .monospaced)).lineLimit(1)
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private var actionsMenu: some View {
+    Menu {
+        Button("Move without resuming…") { pickMove(resume: false) }
+            .disabled(store.moving[job.id] != nil || job.pendingMove != nil || job.status == .stopping)
+        Button("Recover source automatically") { store.resume(job.id) }
+            .disabled(job.status.active || job.status == .completed || store.moving[job.id] != nil)
+        Button("Reconnect source…") {
+            recoveryMoves = false; recoveryRestarts = false; recovering = true
+        }.disabled(job.status.active || store.moving[job.id] != nil || job.pendingMove != nil || job.status == .completed)
+        if job.pendingMove != nil {
+            Button("Cancel pending move") { store.cancelPendingMove(job.id) }
+                .disabled(store.moving[job.id] != nil)
+        }
+        Divider()
+        Button(showLog ? "Hide terminal output" : "Show terminal output") { showLog.toggle(); if showLog { showDetails = true } }
+        Button("Reveal in Finder") {
+            let file = URL(fileURLWithPath: job.path)
+            if FileManager.default.fileExists(atPath: file.path) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+            else { NSWorkspace.shared.open(file.deletingLastPathComponent()) }
+        }
+        Button("Open file") { NSWorkspace.shared.open(URL(fileURLWithPath: job.path)) }
+            .disabled(job.status != .completed || !FileManager.default.fileExists(atPath: job.path))
+        Button("Restart from zero…") { if store.restoreCommand(job.id) { confirmingRestart = true } else { recoveryMoves = false; recoveryRestarts = true; recovering = true } }
+            .disabled(job.status.active || store.moving[job.id] != nil)
+        Divider()
+        Button("Remove from history", role: .destructive) { store.remove(job.id) }
+            .disabled(job.status.active || store.moving[job.id] != nil || job.pendingMove != nil)
+    } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -238,30 +265,20 @@ struct TransferRow: View {
                         Button { store.stop(job.id) } label: { Label("Pause", systemImage: "pause.fill") }
                             .disabled(job.status == .stopping || store.moving[job.id] != nil)
                     } else {
-                        Button { resume(move: false) } label: { Label("Resume", systemImage: "play.fill") }
+                        Button {
+                            if job.needsSource == true {
+                                recoveryMoves = false; recoveryRestarts = false; recovering = true
+                            } else { resume(move: false) }
+                        } label: { Label(job.needsSource == true ? "Reconnect…" : "Resume", systemImage: "play.fill") }
                             .disabled(store.moving[job.id] != nil)
                     }
-                    Button { resume(move: true) } label: { Label("Move & Resume", systemImage: "folder.badge.plus") }
+                    Button { resume(move: true) } label: { Label(job.pendingMove == nil ? "Move & Resume" : "Retry Move", systemImage: "folder.badge.plus") }
                         .disabled(store.moving[job.id] != nil || job.status == .stopping)
                 }
                 Button { showDetails.toggle(); if !showDetails { showLog = false } } label: {
                     Image(systemName: showDetails ? "chevron.up" : "chevron.down")
                 }.buttonStyle(.borderless).help(showDetails ? "Hide details" : "Show details")
-                Menu {
-                    Button(showLog ? "Hide terminal output" : "Show terminal output") { showLog.toggle(); if showLog { showDetails = true } }
-                    Button("Reveal in Finder") {
-                        let file = URL(fileURLWithPath: job.path)
-                        if FileManager.default.fileExists(atPath: file.path) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
-                        else { NSWorkspace.shared.open(file.deletingLastPathComponent()) }
-                    }
-                    Button("Open file") { NSWorkspace.shared.open(URL(fileURLWithPath: job.path)) }
-                        .disabled(job.status != .completed || !FileManager.default.fileExists(atPath: job.path))
-                    Button("Restart from zero…") { if store.restoreCommand(job.id) { confirmingRestart = true } else { recoveryMoves = false; recoveryRestarts = true; recovering = true } }
-                        .disabled(job.status.active || store.moving[job.id] != nil)
-                    Divider()
-                    Button("Remove from history", role: .destructive) { store.remove(job.id) }
-                        .disabled(job.status.active || store.moving[job.id] != nil)
-                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
+                actionsMenu
             }.controlSize(.small)
             HStack(spacing: 10) {
                 if let fraction = fraction {
@@ -317,10 +334,10 @@ struct TransferRow: View {
                 else { store.retry(job.id, resume: true) }
             }
         }
-        .confirmationDialog("Move and resume this transfer?", isPresented: $confirmingMove, titleVisibility: .visible) {
-            Button("Move & Resume") { if let folder = moveFolder { store.move(job.id, to: folder) } }
+        .confirmationDialog(moveAndResume ? "Move and resume this transfer?" : "Move this file?", isPresented: $confirmingMove, titleVisibility: .visible) {
+            Button(moveAndResume ? "Move & Resume" : "Move") { if let folder = moveFolder { store.move(job.id, to: folder, resume: moveAndResume) } }
             Button("Cancel", role: .cancel) {}
-        } message: { Text("Pause, copy and verify the partial file, then resume at the new destination.") }
+        } message: { Text(moveAndResume ? "Move and verify the partial file first, then resume or automatically recover its source. The file stays at the new destination even if recovery fails." : "Move and verify the file without starting a download.") }
         .alert("Restart from zero?", isPresented: $confirmingRestart) {
             Button("Restart and overwrite", role: .destructive) { store.retry(job.id, resume: false) }
             Button("Cancel", role: .cancel) {}
@@ -341,7 +358,7 @@ struct RecoverTransfer: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Recover paused transfer").font(.headline)
             Text(job.name).font(.system(.body, design: .monospaced)).lineLimit(2)
-            Text("The older app did not save the original command. Paste the same curl command to reconnect this partial file. Existing bytes and filename will be preserved.")
+            Text("Reconnect this file with the original or renewed curl command only if automatic recovery cannot verify its source. The destination and existing bytes are retained.")
                 .font(.callout).foregroundStyle(.secondary)
             TextEditor(text: $command).font(.system(size: 12, design: .monospaced))
                 .frame(height: 130).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.secondary.opacity(0.4)))

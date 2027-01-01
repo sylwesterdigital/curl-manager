@@ -15,21 +15,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         header = self.headers.get("Range")
-        begin = 0
+        begin, end = 0, len(DATA)-1
         if header:
-            match = re.fullmatch(r"bytes=(\d+)-", header)
-            if not match or int(match[1]) >= len(DATA):
+            match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
+            if not match or int(match[1]) >= len(DATA) or (match[2] and int(match[2]) < int(match[1])):
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{len(DATA)}")
                 self.end_headers()
                 return
             begin = int(match[1])
-        content = DATA[begin:]
+            if match[2]: end = min(end, int(match[2]))
+        content = DATA[begin:end+1]
         self.send_response(206 if header else 200)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", '"curl-manager-fixture-v1"')
         if header:
-            self.send_header("Content-Range", f"bytes {begin}-{len(DATA)-1}/{len(DATA)}")
+            self.send_header("Content-Range", f"bytes {begin}-{end}/{len(DATA)}")
         self.end_headers()
         try:
             self.wfile.write(content)

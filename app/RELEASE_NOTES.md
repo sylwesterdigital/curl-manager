@@ -1,7 +1,9 @@
-# curl-manager 0.1.3
+# curl-manager 0.1.4
 
-- Compact, always-visible transfer rows: file, progress, downloaded/total bytes, speed, ETA, destination and controls. Details and terminal output are optional.
-- Paused rows always offer Resume and Move & Resume. A recovery dialog accepts the original command for older rows whose command was not retained; it does not replace the partial filename.
-- Commands are stored in macOS Keychain, not history JSON; future paused transfers can resume after relaunch. Clear history preserves unfinished rows.
-- Update checkpoint pauses and resumes active transfers through subsequent Sparkle updates. The one-time --stay helper preserves active downloads from 0.1.2 without moving their files.
-- Native tests cover legacy recovery, retained commands, move and resume, and update checkpoint.
+- Move & Resume no longer requires an original command before choosing a folder or moving the partial file. Move without resuming is also available.
+- Automatic legacy recovery reconstructs a candidate HTTPS URL from the saved host/path and verifies every existing byte using a bounded Range response. Invalid, unauthorized, or mismatched sources never append bytes. Missing query parameters and credentials cannot be reconstructed; use Reconnect only when required.
+- Store the verified source in Keychain before launching; retain an HTTP If-Range validator when available and check the resulting full size.
+- Commit job metadata before launching a writer. The history path is authoritative even if a cached Keychain command has an older destination.
+- Journal relocation intent before stopping/copying; replay interrupted copies without overwriting either file. Release the old file only after verification and committed destination.
+- Verify destination folder/mount and recorded volume UUID before writing; do not recreate a missing external-volume folder on the laptop SSD.
+- Native integration coverage: bounded byte-range verification, source mismatch without corrupting a partial, relocation without a command, interrupted-copy replay, existing concurrent downloads and update checkpoints.

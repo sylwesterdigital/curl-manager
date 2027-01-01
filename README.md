@@ -13,8 +13,8 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.3.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.3.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.4.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.4.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
@@ -69,7 +69,7 @@ Every transfer has an always-visible compact row with its file name, state, prog
 
 This release handles one HTTP(S) GET file per command, with commonly used cURL options for archive downloads. It supports -o, -O, -L, -C -, retry, speed limit, headers, cookies, referer, proxy and common connection options. It uses /usr/bin/curl even if the pasted command points at a Homebrew curl. It follows redirects, fails on HTTP errors, disables URL globbing and .curlrc, and forces the classic progress meter. The supported options are enumerated by the native parser. It does not run shell expressions, pipelines, arbitrary programs, multiple URLs per command, remote header filenames, upload/POST requests, --config, terminal-dependent prompts or curl's --parallel. The app can run multiple independent transfers concurrently instead.
 
-History (destination, group, query-free source label, status, progress) is stored in private local JSON at `~/Library/Application Support/curl-manager/history.json`. The full parsed command (including sensitive URL, cookies and headers, if any) is retained in macOS Keychain; raw logs remain in memory. Paused transfers created or recovered in 0.1.3 can resume after a full quit. Older rows without a saved command ask for the original command once; match the same unchanged resource, including any necessary credentials, to preserve the existing bytes. Clear history removes only completed entries and does not delete downloaded files.
+History (destination, group, query-free source label, status, progress) is stored in private local JSON at `~/Library/Application Support/curl-manager/history.json`. The full parsed command (including sensitive URL, cookies and headers, if any) is retained in macOS Keychain; raw logs remain in memory. Paused transfers created or recovered in 0.1.3 can resume after a full quit. Older rows without a saved command attempt automatic HTTPS source recovery, comparing every saved byte with a bounded response. The missing query string and credentials cannot be inferred; if automatic recovery fails, Reconnect lets the owner supply the original or renewed command. The partial file stays at its selected destination. Clear history removes only completed entries and does not delete downloaded files.
 
 No app-specific Apple passwords, download credentials, session history, or downloaded archives belong in the Git repo or public releases. Downloads should be placed outside this source repository.
 
@@ -88,9 +88,9 @@ For future release generation, bump `app/Version.xcconfig` marketing version and
 
 ## Move & Resume
 
-Choose **Move & Resume** on an active or paused row, select a destination folder and confirm. The app pauses a writer if needed, copies and verifies partial bytes, updates the saved command and history, releases the original copy when safe, and resumes using HTTP Range. The destination must be mounted and the server must support the same unchanged resource and ranges.
+Choose **Move & Resume** even on a legacy row whose original command was lost. Select the destination; the app journals the relocation, pauses the writer if needed, copies and verifies the partial file, commits the new path and releases the original copy when safe. Only then does it resume or try to recover the source automatically. If recovery cannot verify the saved URL and bytes, the download remains paused at the new location. The row menu also offers Move without resuming, Retry Move after an interrupted relocation, and Reconnect source. A recorded volume UUID and mounted-folder checks prevent a missing external drive from being silently replaced by an internal-drive path. Interrupted copies are replayed on launch; mismatched destination files are never overwritten.
 
-### Upgrade from 0.1.2 with active downloads
+### Upgrade from 0.1.2 and earlier with active downloads
 
 Publish the new release with the watcher while downloads continue. Once published, run from the repository:
 
@@ -98,4 +98,4 @@ Publish the new release with the watcher while downloads continue. Once publishe
 python3 app/scripts/migrate-active.py --stay
 ```
 
-The helper saves exact arguments of active curl-manager child processes to a private temporary handoff, pauses them, and leaves all files in their existing destinations. Then choose **Check for Updates** in the old app. The updated app imports and resumes these transfers. A paused legacy row has no live process to inspect; Resume or Move & Resume opens the recovery dialog if necessary. For past versions whose active files still need to move, omit --stay to choose a new destination. Later updates can checkpoint the active commands saved in Keychain without this helper. If a server refuses Range requests or a signed URL expires, the partial file is retained; it cannot safely be completed until the source is available again.
+The helper saves exact arguments of active curl-manager child processes to a private temporary handoff, pauses them, and leaves all files in their existing destinations. Then choose **Check for Updates** in the old app. The updated app imports and resumes these transfers. A paused legacy row has no live process to inspect; the new app attempts automatic source verification after moving or resuming. Reconnect is a fallback only. For past versions whose active files still need to move, omit --stay to choose a new destination. Later updates can checkpoint the active commands saved in Keychain without this helper. If a server refuses Range requests or a signed URL expires, the partial file is retained; it cannot safely be completed until the source is available again.

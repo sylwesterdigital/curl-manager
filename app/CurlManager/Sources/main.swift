@@ -37,6 +37,7 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         #endif
         showWindow()
         store.importHandoff()
+        store.recoverPendingMoves()
         store.resumeAfterUpdate()
     }
 

@@ -21,6 +21,10 @@ struct Transfer: Codable, Identifiable {
     var resumeOffset: Int64? = nil
     var diskBytes: Int64 = 0
     var message = ""
+    var volumeUUID: String? = nil
+    var expectedBytes: Int64? = nil
+    var needsSource: Bool? = nil
+    var pendingMove: MoveIntent? = nil
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
 }
 
@@ -52,12 +56,15 @@ final class TransferStore: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private var lastSave = Date.distantPast
     private let vault: CommandVault
+    private let legacyResolver: (Transfer) throws -> RecoveredSource
     private let history: URL
     private let persistPreferences: Bool
     private let fm = FileManager.default
     var activeCount: Int { jobs.filter { $0.status.active || moving[$0.id] != nil }.count }
 
-    init(historyOverride: URL? = nil, directoryOverride: URL? = nil, commandVault: CommandVault? = nil) {
+    init(historyOverride: URL? = nil, directoryOverride: URL? = nil, commandVault: CommandVault? = nil,
+         legacyResolver: ((Transfer) throws -> RecoveredSource)? = nil) {
+        self.legacyResolver = legacyResolver ?? LegacyRecovery.recover
         vault = commandVault ?? (historyOverride == nil ? KeychainCommandVault() as CommandVault : MemoryCommandVault())
         persistPreferences = historyOverride == nil
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -94,7 +101,7 @@ final class TransferStore: ObservableObject {
 
     private func startSpec(_ spec: DownloadSpec, id: UUID, completed: Bool = false) throws {
         let dest = spec.destination
-        let isActive = jobs.contains { $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() }
+        let isActive = jobs.contains { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() }
         guard !isActive, !moveTargets.values.contains(where: { $0.resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() }) else { throw CommandError("Another transfer is already using this file.") }
         if let attributes = try? fm.attributesOfItem(atPath: dest.path) {
             guard attributes[.type] as? FileAttributeType == .typeRegular else { throw CommandError("The destination exists but is not a regular file.") }
@@ -104,14 +111,22 @@ final class TransferStore: ObservableObject {
         }
         var transfer = Transfer(id: id, group: spec.group, source: spec.sourceLabel,
                                 path: dest.path, created: Date(), status: completed ? .completed : .starting)
+        let folder = dest.deletingLastPathComponent()
+        try checkVolume(folder, expected: nil)
+        transfer.volumeUUID = volumeUUID(folder)
+        transfer.diskBytes = diskSize(dest.path)
         try vault.save(spec, id: transfer.id)
         specs[transfer.id] = spec
-        if completed {
-            transfer.diskBytes = diskSize(dest.path); transfer.meter.percent = 100
-        }
+        if completed { transfer.meter.percent = 100 }
         jobs.removeAll { $0.id == id }
         jobs.insert(transfer, at: 0)
-        if completed { persist() } else { launch(transfer.id, resume: spec.initialResume) }
+        // Persist full command and job metadata before starting any writer.
+        persist()
+        guard storageError == nil else {
+            update(id) { $0.status = .failed; $0.message = "Could not commit transfer metadata; no download started." }
+            throw CommandError("Could not commit transfer metadata; no download started.")
+        }
+        if !completed { launch(transfer.id, resume: spec.initialResume) }
     }
 
     func restoreCommand(_ id: UUID) -> Bool {
@@ -119,10 +134,12 @@ final class TransferStore: ObservableObject {
         guard let job = jobs.first(where: { $0.id == id }) else { return false }
         do {
             guard let spec = try vault.load(id) else { return false }
-            guard spec.sourceLabel == job.source, spec.destination.path == job.path else {
-                throw CommandError("Saved command does not match the recorded file.")
+            guard spec.sourceLabel == job.source else {
+                throw CommandError("Saved command does not match the recorded source.")
             }
-            specs[id] = spec
+            // History is the authority for the output path. A crash between
+            // a verified path commit and caching the new command cannot strand it.
+            specs[id] = spec.destination.path == job.path ? spec : spec.relocated(to: URL(fileURLWithPath: job.path))
             return true
         } catch {
             update(id) { $0.message = error.localizedDescription }
@@ -130,7 +147,7 @@ final class TransferStore: ObservableObject {
         }
     }
     func canRetry(_ id: UUID) -> Bool { moving[id] == nil && restoreCommand(id) }
-    func canMove(_ id: UUID) -> Bool { moving[id] == nil && restoreCommand(id) }
+    func canMove(_ id: UUID) -> Bool { moving[id] == nil && jobs.contains { $0.id == id } }
     func attach(_ id: UUID, command: String) throws {
         guard let job = jobs.first(where: { $0.id == id }), !job.status.active, moving[id] == nil else {
             throw CommandError("Transfer is not paused.")
@@ -143,12 +160,76 @@ final class TransferStore: ObservableObject {
         let spec = parsed.relocated(to: path)
         try vault.save(spec, id: id)
         specs[id] = spec
-        update(id) { $0.message = "" }
+        update(id) { $0.message = ""; $0.needsSource = false; $0.expectedBytes = nil }
         persist()
     }
+    // Resume is a user action. Recover old missing command metadata without
+    // requiring terminal history or a pasted command, but never append blindly.
+    func resume(_ id: UUID) {
+        guard let job = jobs.first(where: { $0.id == id }),
+              !job.status.active, job.status != .completed, moving[id] == nil else { return }
+        if job.pendingMove != nil { retryPendingMove(id); return }
+        if restoreCommand(id) { retry(id, resume: true); return }
+        let target = URL(fileURLWithPath: job.path)
+        do {
+            try checkVolume(target.deletingLastPathComponent(), expected: job.volumeUUID)
+            guard try VerifiedMove.size(target) >= job.diskBytes else {
+                throw CommandError("Partial file is missing or shorter than recorded.")
+            }
+        } catch {
+            update(id) { $0.message = error.localizedDescription }; persist(); return
+        }
+        moving[id] = "Verifying saved source…"
+        let recover = legacyResolver
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            do {
+                let recovered = try recover(job)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    defer { self.moving[id] = nil }
+                    do {
+                        try self.checkVolume(target.deletingLastPathComponent(), expected: job.volumeUUID)
+                        let size = try VerifiedMove.size(target)
+                        guard size == recovered.prefixSize, size >= job.diskBytes, recovered.total >= size else {
+                            throw CommandError("Partial file size changed during recovery.")
+                        }
+                        var arguments = ["--header", "Accept-Encoding: identity"]
+                        if let validator = recovered.validator {
+                            arguments += ["--header", "If-Range: " + validator]
+                        }
+                        let spec = DownloadSpec(url: recovered.url, arguments: arguments, destination: target,
+                                                directory: target.deletingLastPathComponent(), group: job.group, sourceLabel: job.source,
+                                                explicitDestination: true, initialResume: true, verbose: false)
+                        try self.vault.save(spec, id: id)
+                        self.specs[id] = spec
+                        self.update(id) { $0.expectedBytes = recovered.total; $0.needsSource = false; $0.message = "Source verified."; $0.diskBytes = size }
+                        self.persist()
+                        guard self.storageError == nil else { throw CommandError("Could not commit the recovered command.") }
+                        self.moving[id] = nil
+                        if size == recovered.total {
+                            self.update(id) { $0.status = .completed; $0.meter.percent = 100; $0.message = "" }
+                            self.persist()
+                        } else { self.retry(id, resume: true) }
+                    } catch {
+                        self.update(id) { $0.message = error.localizedDescription; $0.needsSource = true }
+                        self.persist()
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.moving[id] = nil
+                    self.update(id) { $0.message = error.localizedDescription; $0.needsSource = true }
+                    self.persist()
+                }
+            }
+        }
+    }
+
     func retry(_ id: UUID, resume: Bool) {
         guard let job = jobs.first(where: { $0.id == id }), !job.status.active, restoreCommand(id), moving[id] == nil else { return }
-        if jobs.contains(where: { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == URL(fileURLWithPath: job.path).resolvingSymlinksInPath() }) {
+        if jobs.contains(where: { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == URL(fileURLWithPath: job.path).resolvingSymlinksInPath() }) ||
+            moveTargets.values.contains(where: { $0.resolvingSymlinksInPath().path == URL(fileURLWithPath: job.path).resolvingSymlinksInPath().path }) {
             update(id) { $0.message = "Another transfer is writing this file." }; return
         }
         if let type = (try? fm.attributesOfItem(atPath: job.path))?[.type] as? FileAttributeType, type != .typeRegular {
@@ -166,8 +247,53 @@ final class TransferStore: ObservableObject {
     private func diskSize(_ path: String) -> Int64 {
         ((try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value ?? 0
     }
+    private func volumeUUID(_ folder: URL) -> String? {
+        (try? folder.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+    }
+    private func checkVolume(_ folder: URL, expected: String?) throws {
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw CommandError("Destination folder is unavailable; reconnect the original volume.")
+        }
+        if let expected = expected, volumeUUID(folder) != expected {
+            throw CommandError("Destination volume has changed; reconnect the original volume.")
+        }
+        if folder.path.hasPrefix("/Volumes/") {
+            let parts = folder.path.split(separator: "/")
+            let root = URL(fileURLWithPath: "/" + parts.prefix(2).joined(separator: "/"))
+            let parentAttributes = try fm.attributesOfItem(atPath: "/Volumes")
+            let rootAttributes = try fm.attributesOfItem(atPath: root.path)
+            let folderAttributes = try fm.attributesOfItem(atPath: folder.path)
+            // A stale /Volumes/name folder lives on the internal data volume.
+            // Require a different filesystem at the mount point, with the
+            // selected folder on that same filesystem.
+            guard let parentDevice = parentAttributes[.systemNumber] as? NSNumber,
+                  let rootDevice = rootAttributes[.systemNumber] as? NSNumber,
+                  let folderDevice = folderAttributes[.systemNumber] as? NSNumber,
+                  rootDevice != parentDevice, rootDevice == folderDevice else {
+                throw CommandError("External volume is not mounted at its expected path.")
+            }
+        }
+    }
     private func launch(_ id: UUID, resume: Bool) {
-        guard let spec = specs[id], processes[id] == nil else { return }
+        guard let spec = specs[id], let job = jobs.first(where: { $0.id == id }), processes[id] == nil else { return }
+        do {
+            let folder = spec.destination.deletingLastPathComponent()
+            try checkVolume(folder, expected: job.volumeUUID)
+            if (try? fm.destinationOfSymbolicLink(atPath: spec.destination.path)) != nil {
+                throw CommandError("Destination is a symbolic link; refusing to write.")
+            }
+            if job.pendingMove != nil { throw CommandError("Finish the pending relocation before downloading.") }
+            update(id) {
+                $0.volumeUUID = volumeUUID(folder)
+                $0.status = .starting
+                if !resume { $0.expectedBytes = nil }
+            }
+            persist()
+            guard storageError == nil else { throw CommandError("Could not commit transfer metadata.") }
+        } catch {
+            update(id) { $0.status = .failed; $0.message = error.localizedDescription }; persist(); return
+        }
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
@@ -241,7 +367,11 @@ final class TransferStore: ObservableObject {
                     $0.diskBytes = size
                     $0.exitCode = code
                     if code == 0 {
-                        $0.status = .completed; $0.meter.percent = 100; $0.message = ""
+                        if let expected = $0.expectedBytes, expected != size {
+                            $0.status = .failed; $0.message = "Final size did not match the verified source."
+                        } else {
+                            $0.status = .completed; $0.meter.percent = 100; $0.message = ""
+                        }
                     } else if $0.status == .stopping {
                         $0.status = .stopped; $0.message = "Partial file retained."
                     } else {
@@ -311,83 +441,153 @@ final class TransferStore: ObservableObject {
     }
     func stopAll() { for id in Array(processes.keys) { stop(id) } }
 
-    // An active writer must exit before copying. Keep the same row and
-    // command; change only its destination and resume at the verified length.
-    func move(_ id: UUID, to folder: URL) {
-        guard canMove(id), let job = jobs.first(where: { $0.id == id }), let spec = specs[id] else { return }
-        let target = folder.appendingPathComponent(spec.destination.lastPathComponent).standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue,
-              target.resolvingSymlinksInPath() != spec.destination.resolvingSymlinksInPath(),
-              !fm.fileExists(atPath: target.path),
-              (try? fm.destinationOfSymbolicLink(atPath: target.path)) == nil,
-              !jobs.contains(where: { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == target.resolvingSymlinksInPath() }),
-              !moveTargets.values.contains(target) else {
-            update(id) { $0.message = "Choose a different folder with no existing file of that name." }; return
+    // Relocation is independent of source credentials. Record the intent
+    // first, copy/verify, commit the new path, and only then release old data.
+    func move(_ id: UUID, to folder: URL, resume: Bool = true) {
+        guard canMove(id), let job = jobs.first(where: { $0.id == id }) else { return }
+        if job.pendingMove != nil { retryPendingMove(id); return }
+        let original = URL(fileURLWithPath: job.path)
+        let target = folder.appendingPathComponent(original.lastPathComponent).standardizedFileURL
+        do {
+            try checkVolume(folder, expected: nil)
+            try checkVolume(original.deletingLastPathComponent(), expected: job.volumeUUID)
+            guard target.resolvingSymlinksInPath() != original.resolvingSymlinksInPath(),
+                  !fm.fileExists(atPath: target.path),
+                  (try? fm.destinationOfSymbolicLink(atPath: target.path)) == nil,
+                  !jobs.contains(where: { $0.id != id && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == target.resolvingSymlinksInPath() }),
+                  !moveTargets.values.contains(target) else {
+                throw CommandError("Choose a different folder with no existing file of that name.")
+            }
+            if let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+               Int64(available) < diskSize(job.path) {
+                throw CommandError("Not enough free space in the destination folder.")
+            }
+            let intent = MoveIntent(source: original.path, destination: target.path, volumeUUID: volumeUUID(folder), resume: resume,
+                                    sourceVolumeUUID: job.volumeUUID ?? volumeUUID(original.deletingLastPathComponent()))
+            update(id) { $0.pendingMove = intent }
+            persist()
+            guard storageError == nil else {
+                update(id) { $0.pendingMove = nil }
+                throw CommandError("Could not record the relocation; no files moved.")
+            }
+            moveTargets[id] = target; moving[id] = "Pausing for migration…"
+            if job.status.active { stop(id) } else { beginMove(id) }
+        } catch { update(id) { $0.message = error.localizedDescription }; persist() }
+    }
+    func retryPendingMove(_ id: UUID) {
+        guard let job = jobs.first(where: { $0.id == id }), let intent = job.pendingMove,
+              !job.status.active, moving[id] == nil else { return }
+        guard !jobs.contains(where: { $0.id != id && $0.status.active && ($0.path == intent.source || $0.path == intent.destination) }),
+              !moveTargets.values.contains(URL(fileURLWithPath: intent.destination)) else {
+            update(id) { $0.message = "Another transfer is using the relocation path." }; return
         }
-        if let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
-           Int64(available) < diskSize(job.path) {
-            update(id) { $0.message = "Not enough space in the destination folder." }; return
-        }
-        moveTargets[id] = target; moving[id] = "Pausing for migration…"
-        if job.status.active { stop(id) } else { beginMove(id) }
+        moveTargets[id] = URL(fileURLWithPath: intent.destination); moving[id] = "Recovering relocation…"
+        beginMove(id)
+    }
+    func recoverPendingMoves() {
+        for id in jobs.filter({ $0.pendingMove != nil && !$0.status.active }).map(\.id) { retryPendingMove(id) }
+    }
+    func cancelPendingMove(_ id: UUID) {
+        guard let job = jobs.first(where: { $0.id == id }), job.pendingMove != nil,
+              !job.status.active, moving[id] == nil else { return }
+        update(id) { $0.pendingMove = nil; $0.message = "Relocation cancelled; existing files retained." }
+        persist()
+    }
+    private func moveFailed(_ id: UUID, _ message: String) {
+        moveTargets[id] = nil; moving[id] = nil
+        update(id) { $0.message = message }
+        persist()
     }
     private func beginMove(_ id: UUID) {
-        guard let target = moveTargets[id], let spec = specs[id], let job = jobs.first(where: { $0.id == id }),
-              processes[id] == nil else { return }
-        if job.diskBytes > 0 && diskSize(job.path) < job.diskBytes {
-            moveTargets[id] = nil; moving[id] = nil
-            update(id) { $0.message = "Original partial file is missing or shorter than recorded." }; return
-        }
+        guard let target = moveTargets[id], let job = jobs.first(where: { $0.id == id }),
+              let intent = job.pendingMove, processes[id] == nil else { return }
+        let original = URL(fileURLWithPath: intent.source)
+        let alreadyCommitted = job.path == target.path
         let wasComplete = job.status == .completed
-        let original = spec.destination
+        do {
+            guard original.resolvingSymlinksInPath() != target.resolvingSymlinksInPath() else {
+                throw CommandError("Relocation source and destination must be different.")
+            }
+            try checkVolume(target.deletingLastPathComponent(), expected: intent.volumeUUID)
+            if !alreadyCommitted {
+                try checkVolume(original.deletingLastPathComponent(), expected: intent.sourceVolumeUUID ?? job.volumeUUID)
+                guard diskSize(original.path) >= job.diskBytes else {
+                    throw CommandError("Original partial file is missing or shorter than recorded.")
+                }
+            }
+        } catch { moveFailed(id, error.localizedDescription); return }
         moving[id] = "Copying and verifying partial file…"
         DispatchQueue.global(qos: .utility).async { [weak self] in
             do {
-                let initial = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                var last = Date.distantPast
-                let size = try VerifiedMove.copy(original, to: target) { copied in
-                    if Date().timeIntervalSince(last) > 0.5 {
-                        last = Date()
-                        DispatchQueue.main.async { [weak self] in
-                            self?.moving[id] = "Copying " + ByteCountFormatter.string(fromByteCount: copied, countStyle: .file)
+                let fm = FileManager.default
+                let initial = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
+                var size: Int64
+                if fm.fileExists(atPath: target.path) {
+                    // Replay after a crash between the copy and path commit.
+                    // Never overwrite a conflicting destination.
+                    size = try VerifiedMove.size(target)
+                    if fm.fileExists(atPath: original.path) {
+                        guard try VerifiedMove.size(original) == size,
+                              try VerifiedMove.hash(original) == VerifiedMove.hash(target) else {
+                            throw CommandError("Existing destination does not match original; both files retained.")
+                        }
+                    } else if !alreadyCommitted || size != job.diskBytes {
+                        throw CommandError("Cannot verify interrupted relocation; files retained.")
+                    }
+                } else if alreadyCommitted {
+                    throw CommandError("Committed destination is unavailable.")
+                } else {
+                    var last = Date.distantPast
+                    size = try VerifiedMove.copy(original, to: target) { copied in
+                        if Date().timeIntervalSince(last) > 0.5 {
+                            last = Date()
+                            DispatchQueue.main.async { [weak self] in
+                                self?.moving[id] = "Copying " + ByteCountFormatter.string(fromByteCount: copied, countStyle: .file)
+                            }
                         }
                     }
                 }
+                let verifiedSize = size
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
-                    let relocated = spec.relocated(to: target)
-                    do { try self.vault.save(relocated, id: id) }
-                    catch {
-                        self.moveTargets[id] = nil; self.moving[id] = nil
-                        self.update(id) { $0.message = "Verified copy retained; original retained because Keychain save failed." }
-                        self.persist(); return
-                    }
-                    self.specs[id] = relocated
-                    self.update(id) { $0.path = target.path; $0.diskBytes = size; $0.message = "Verified destination." }
+                    do {
+                        try self.checkVolume(target.deletingLastPathComponent(), expected: intent.volumeUUID)
+                        if verifiedSize > 0 { guard try VerifiedMove.size(target) == verifiedSize else { throw CommandError("Verified destination changed.") } }
+                    } catch { self.moveFailed(id, error.localizedDescription); return }
+                    // Commit the authoritative path independently of Keychain.
+                    self.update(id) { $0.path = target.path; $0.volumeUUID = intent.volumeUUID; $0.diskBytes = verifiedSize; $0.message = "Verified destination." }
                     self.persist()
-                    // Free SSD space only after the verified destination is
-                    // published and the updated history is safely stored.
+                    guard self.storageError == nil else {
+                        self.update(id) { $0.path = job.path; $0.volumeUUID = job.volumeUUID; $0.diskBytes = job.diskBytes }
+                        self.moveFailed(id, "Could not commit new path; original retained."); return
+                    }
+                    // If a command is available, update its cache; a stale
+                    // cached path is okay because history is authoritative.
+                    if self.restoreCommand(id), let spec = self.specs[id] {
+                        let relocated = spec.relocated(to: target)
+                        self.specs[id] = relocated
+                        try? self.vault.save(relocated, id: id)
+                    }
                     var retained = false
                     if self.fm.fileExists(atPath: original.path) {
-                        let current = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                        if self.storageError == nil, (try? VerifiedMove.size(target)) == size,
+                        let current = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
+                        // Require size/mtime and file identity before deletion.
+                        let sameIdentity = (initial?.fileResourceIdentifier as? NSObject) == (current?.fileResourceIdentifier as? NSObject)
+                        let originalVolumeOK = (try? self.checkVolume(original.deletingLastPathComponent(), expected: intent.sourceVolumeUUID)) != nil
+                        if originalVolumeOK, (try? VerifiedMove.size(target)) == verifiedSize,
                            initial?.contentModificationDate == current?.contentModificationDate,
-                           initial?.fileSize == current?.fileSize {
+                           initial?.fileSize == current?.fileSize, sameIdentity {
                             do { try self.fm.removeItem(at: original) } catch { retained = true }
                         } else { retained = true }
                     }
-                    self.moveTargets[id] = nil; self.moving[id] = nil
-                    if !wasComplete { self.launch(id, resume: true) }
-                    if retained { self.update(id) { $0.message = "Moved; original retained because it could not be safely removed." } }
+                    self.update(id) { $0.pendingMove = nil; $0.message = retained ? "Moved; original retained for safety." : "Moved to destination." }
                     self.persist()
+                    self.moveTargets[id] = nil; self.moving[id] = nil
+                    if intent.resume && !wasComplete { self.resume(id) }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.moveTargets[id] = nil; self.moving[id] = nil
-                    self.update(id) { $0.message = "Migration failed; original retained. " + error.localizedDescription }
-                    self.persist()
+                    self?.moveFailed(id, "Relocation pending: " + error.localizedDescription)
                 }
             }
         }
@@ -468,8 +668,8 @@ final class TransferStore: ObservableObject {
         do {
             let ids = try JSONDecoder().decode([UUID].self, from: Data(contentsOf: updateCheckpoint))
             for id in ids {
-                if let job = jobs.first(where: { $0.id == id }), !job.status.active, job.status != .completed {
-                    retry(id, resume: true)
+                if let job = jobs.first(where: { $0.id == id }), !job.status.active, job.status != .completed, job.pendingMove == nil {
+                    resume(id)
                 }
             }
             try fm.removeItem(at: updateCheckpoint)
@@ -477,11 +677,11 @@ final class TransferStore: ObservableObject {
     }
 
     func remove(_ id: UUID) {
-        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, moving[id] == nil else { return }
+        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, moving[id] == nil, job.pendingMove == nil else { return }
         jobs.removeAll { $0.id == id }; specs[id] = nil; vault.remove(id); logs[id] = nil; persist()
     }
     func clearFinished() {
-        let removable = Set(jobs.filter { $0.status == .completed && moving[$0.id] == nil }.map(\.id))
+        let removable = Set(jobs.filter { $0.status == .completed && moving[$0.id] == nil && $0.pendingMove == nil }.map(\.id))
         for id in removable { specs[id] = nil; vault.remove(id); logs[id] = nil }
         jobs.removeAll { removable.contains($0.id) }; persist()
     }
