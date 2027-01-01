@@ -58,12 +58,14 @@ struct DownloadSpec {
     let sourceLabel: String
     let explicitDestination: Bool
     let initialResume: Bool
+    let verbose: Bool
 
     func processArguments(resume: Bool) -> [String] {
         // --disable must be first: do not import terminal ~/.curlrc options that
         // could redirect output, disable progress or execute another transfer.
         var args = ["--disable", "--globoff", "--location", "--fail", "--show-error", "--proto", "=http,https", "--proto-redir", "=http,https"]
         args += arguments
+        if verbose { args.append("--verbose") }
         if resume { args += ["--continue-at", "-"] }
         args += ["--output", destination.path, "--url", url.absoluteString]
         return args
@@ -75,7 +77,7 @@ enum CurlCommand {
         "location", "fail", "show-error", "remote-name", "silent", "progress-bar",
         "compressed", "ipv4", "ipv6", "http1.0", "http1.1", "http2",
         "retry-all-errors", "retry-connrefused", "insecure", "create-dirs", "globoff",
-        "no-keepalive", "tcp-nodelay", "disable"
+        "no-keepalive", "tcp-nodelay", "disable", "verbose", "no-verbose"
     ]
     private static let valueOptions: Set<String> = [
         "url", "output", "continue-at", "header", "user-agent", "referer", "cookie",
@@ -89,9 +91,9 @@ enum CurlCommand {
         "g":"globoff", "q":"disable", "o":"output", "C":"continue-at", "H":"header",
         "A":"user-agent", "e":"referer", "b":"cookie", "u":"user", "x":"proxy",
         "U":"proxy-user", "m":"max-time", "Y":"speed-limit", "y":"speed-time",
-        "X":"request", "E":"cert"
+        "X":"request", "E":"cert", "v":"verbose"
     ]
-    static func parse(_ command: String, directory: URL) throws -> DownloadSpec {
+    static func parse(_ command: String, directory: URL, destinationFolder: URL? = nil, verbose: Bool = true) throws -> DownloadSpec {
         let tokens = try CommandLexer.tokens(command)
         guard let first = tokens.first, ["curl", "/usr/bin/curl", "/opt/homebrew/bin/curl", "/usr/local/bin/curl"].contains(first) else {
             throw CommandError("Paste a command beginning with curl.")
@@ -116,7 +118,7 @@ enum CurlCommand {
                 resume = true
             case "request":
                 guard value?.uppercased() == "GET" else { throw CommandError("Only GET downloads are supported.") }
-            case "silent", "progress-bar", "disable", "globoff", "location", "fail", "show-error":
+            case "silent", "progress-bar", "disable", "globoff", "location", "fail", "show-error", "verbose", "no-verbose":
                 break // enforce the standard curl progress meter
             default:
                 args.append("--" + name)
@@ -171,10 +173,13 @@ enum CurlCommand {
         } else {
             target = directory.appendingPathComponent(filename)
         }
-        let dest = target.standardizedFileURL
-        guard !dest.hasDirectoryPath, dest.path != "/" else { throw CommandError("Choose an output file, not a directory.") }
+        let original = target.standardizedFileURL
+        guard !original.hasDirectoryPath, original.path != "/" else { throw CommandError("Choose an output file, not a directory.") }
+        // An explicit folder override changes only the output location, retaining
+        // the filename and original working directory for relative input paths.
+        let dest = (destinationFolder?.appendingPathComponent(original.lastPathComponent) ?? original).standardizedFileURL
         return DownloadSpec(url: url, arguments: args, destination: dest, directory: directory, group: group,
-                            sourceLabel: host + url.path, explicitDestination: output != nil, initialResume: resume)
+                            sourceLabel: host + url.path, explicitDestination: output != nil, initialResume: resume, verbose: verbose)
     }
 }
 
@@ -187,13 +192,17 @@ struct CurlMeter: Codable, Equatable {
 
     static func parse(_ line: String) -> CurlMeter? {
         let a = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard a.count == 12, let percent = Int(a[0]), (0...100).contains(percent),
+        guard a.count >= 12, let percent = Int(a[0]), (0...100).contains(percent),
               let r = Int(a[2]), (0...100).contains(r),
               let x = Int(a[4]), (0...100).contains(x),
               a[7].first?.isNumber == true, a[8].contains(":"), a[9].contains(":"), a[10].contains(":") else { return nil }
+        // A verbose line can begin immediately after the meter's speed
+        // (e.g. "0* Trying ...") without a newline. Preserve the numeric speed.
+        let speed = String(a[11].prefix(while: { "0123456789.kKMGTPE".contains($0) }))
+        guard !speed.isEmpty else { return nil }
         return CurlMeter(percent: percent, total: a[1], received: a[3], xfer: a[5], upload: a[5],
                          percentReceived: a[2], percentXfer: a[4], averageDownload: a[6], averageUpload: a[7],
-                         totalTime: a[8], spent: a[9], left: a[10], currentSpeed: a[11])
+                         totalTime: a[8], spent: a[9], left: a[10], currentSpeed: speed)
     }
     var fraction: Double? { total == "0" || total == "—" ? nil : Double(percent) / 100 }
 }
@@ -214,6 +223,7 @@ struct MeterLines {
         }
         return lines
     }
+    var pendingMeter: CurlMeter? { CurlMeter.parse(String(decoding: pending, as: UTF8.self)) }
     mutating func finish() -> [String] {
         guard !pending.isEmpty else { return [] }
         let line = String(decoding: pending, as: UTF8.self); pending.removeAll(); return [line]

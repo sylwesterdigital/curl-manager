@@ -21,6 +21,14 @@ func runSelfTest() throws {
     let remote = try CurlCommand.parse("curl -sSLO https://example.org/archive/file.tar.gz", directory: folder)
     try check(remote.destination.lastPathComponent == "file.tar.gz", "Remote filename")
     try check(!remote.arguments.contains("--silent"), "Progress suppression")
+    let alternate = URL(fileURLWithPath: "/tmp/alternate folder", isDirectory: true)
+    let overridden = try CurlCommand.parse("curl -vL -o '/tmp/elsewhere/my file.zip' https://example.org/a.zip",
+                                           directory: folder, destinationFolder: alternate, verbose: true)
+    try check(overridden.destination.path == "/tmp/alternate folder/my file.zip", "Destination override")
+    try check(overridden.directory == folder, "Working directory preserved")
+    try check(overridden.processArguments(resume: false).contains("--verbose"), "Verbose switch")
+    let quiet = try CurlCommand.parse("curl -vO https://example.org/a.zip", directory: folder, verbose: false)
+    try check(!quiet.processArguments(resume: false).contains("--verbose"), "Verbose switch disabled")
     let multiline = "curl -L " + "\\" + "\n" + " --url=https://example.org/a.zip"
     let joined = try CurlCommand.parse(multiline, directory: folder)
     try check(joined.destination.lastPathComponent == "a.zip", "Line continuation")
@@ -41,6 +49,11 @@ func runSelfTest() throws {
     let second = parser.feed(Data("M\rfinal\n".utf8))
     try check(first == ["head"] && second == [" 41 100M", "final"], "Fragmented pipe parsing")
     try check(parser.finish().isEmpty, "Unexpected pending data")
+    let merged = CurlMeter.parse(progress + "* Connected to localhost")
+    try check(merged?.currentSpeed == "12.3M", "Meter mixed with verbose output")
+    var pending = MeterLines()
+    _ = pending.feed(Data(("\r" + progress).utf8))
+    try check(pending.pendingMeter?.percent == 41, "Complete meter without trailing newline")
 }
 
 func runIntegrationTest(base: String) throws {
@@ -58,12 +71,26 @@ func runIntegrationTest(base: String) throws {
         }
         try check(predicate(), "Timed out: " + description)
     }
-    try store.add("curl --noproxy '*' --limit-rate 64k -o one.bin '\(base)/fixture.bin'", in: folder)
-    try store.add("curl --noproxy '*' --limit-rate 64k -o two.bin '\(base)/fixture.bin'", in: folder)
+    let destination = folder.appendingPathComponent("selected-folder", isDirectory: true)
+    try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+    try store.add("curl --noproxy '*' --limit-rate 32k -o '/tmp/ignored-folder/one.bin' '\(base)/fixture.bin'",
+                  in: folder, destinationFolder: destination, verbose: true)
+    try store.add("curl --noproxy '*' --limit-rate 32k -o two.bin '\(base)/fixture.bin'", in: folder, verbose: false)
     try check(store.activeCount == 2, "Transfers are not concurrent")
     guard let one = store.jobs.first(where: { $0.name == "one.bin" })?.id else { throw CommandError("Missing transfer") }
+    // Regression: live meter, diagnostics and elapsed time must arrive well
+    // before curl exits, not merely after EOF of a buffered stderr pipe.
+    try wait("live progress and verbose output before completion", timeout: 5) {
+        guard let first = store.jobs.first(where: { $0.id == one }),
+              let second = store.jobs.first(where: { $0.name == "two.bin" }) else { return false }
+        return first.status == .running && second.status == .running
+            && first.meter.percent > 0 && first.meter.percent < 100
+            && second.meter.percent > 0 && second.meter.percent < 100
+            && first.diskBytes > 0 && (store.live[one]?.elapsed ?? 0) > 0
+            && (store.logs[one] ?? []).contains(where: { $0.contains("HTTP/") })
+    }
     try wait("first partial") {
-        let file = folder.appendingPathComponent("one.bin")
+        let file = destination.appendingPathComponent("one.bin")
         let attr = try? fm.attributesOfItem(atPath: file.path)
         let bytes = (attr?[.size] as? NSNumber)?.intValue ?? 0
         return bytes > 0 && bytes < 262144
@@ -74,7 +101,7 @@ func runIntegrationTest(base: String) throws {
     try wait("complete transfers") { store.activeCount == 0 }
     try check(store.jobs.count == 2 && store.jobs.allSatisfy { $0.status == .completed }, "Unexpected transfer state: \(store.jobs.map { $0.status.rawValue })")
     let expected = Data((0..<262144).map { UInt8($0 % 251) })
-    let oneData = try Data(contentsOf: folder.appendingPathComponent("one.bin"))
+    let oneData = try Data(contentsOf: destination.appendingPathComponent("one.bin"))
     let twoData = try Data(contentsOf: folder.appendingPathComponent("two.bin"))
     try check(oneData == expected && twoData == expected, "Downloaded bytes mismatch")
     let saved = TransferStore(historyOverride: history, directoryOverride: folder)

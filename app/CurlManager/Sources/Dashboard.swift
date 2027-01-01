@@ -120,7 +120,7 @@ struct Dashboard: View {
                 Button {
                     if let chosen = chooseFolder(store.directory) { store.directory = chosen }
                 } label: {
-                    Text(store.directory.path).lineLimit(1).truncationMode(.middle)
+                    Text("Default folder: " + store.directory.path).lineLimit(1).truncationMode(.middle)
                 }.buttonStyle(.plain).help("Change default download folder")
                 Spacer()
                 Button("Stop all") { store.stopAll() }.disabled(store.activeCount == 0)
@@ -140,9 +140,22 @@ struct Dashboard: View {
 struct TransferRow: View {
     let job: Transfer
     @ObservedObject var store: TransferStore
-    @State private var showLog = false
+    @State private var showLog = true
     @State private var confirmingRestart = false
 
+    private var current: LiveTransfer? { store.live[job.id] }
+    private var elapsed: String {
+        if job.meter.spent != "—" && job.meter.spent != "--:--:--" { return job.meter.spent }
+        guard let sample = current else { return job.meter.spent }
+        let sec = Int(sample.elapsed)
+        return String(format: "%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60)
+    }
+    private var activity: String {
+        guard let sample = current else { return job.status.label }
+        let now = ProcessInfo.processInfo.systemUptime
+        let output = sample.lastOutput.map { "output " + String(Int(max(0, now - $0))) + "s ago" } ?? "waiting for cURL output"
+        return "PID \(sample.pid) · " + output
+    }
     private var tint: Color {
         switch job.status {
         case .running, .starting: return .accentColor
@@ -165,6 +178,9 @@ struct TransferRow: View {
                     .help(job.path)
                 Text(job.status.label).font(.caption).foregroundStyle(tint)
                 Spacer()
+                Button { showLog.toggle() } label: {
+                    Label(showLog ? "Hide output" : "Live output", systemImage: "terminal")
+                }.buttonStyle(.borderless)
                 if job.status.active {
                     Button { store.stop(job.id) } label: { Image(systemName: "stop.fill") }
                         .help("Stop and retain partial file").disabled(job.status == .stopping)
@@ -184,6 +200,14 @@ struct TransferRow: View {
                     Divider()
                     Button("Remove from history", role: .destructive) { store.remove(job.id) }.disabled(job.status.active)
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "folder").foregroundStyle(.secondary)
+                Text(URL(fileURLWithPath: job.path).deletingLastPathComponent().path)
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer()
+                Text(activity).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             HStack(spacing: 10) {
                 if job.status == .completed {
@@ -209,9 +233,13 @@ struct TransferRow: View {
             HStack(spacing: 8) {
                 stat("Avg Upload", job.meter.averageUpload)
                 stat("Time Total", job.meter.totalTime)
-                stat("Time Spent", job.meter.spent)
+                stat("Time Spent", elapsed)
                 stat("Time Left", job.meter.left)
-                stat("Current Speed", job.status.active ? job.meter.currentSpeed : "—")
+                if current != nil && job.meter.currentSpeed == "—" {
+                    stat("Disk rate", formattedSize(Int64(current?.diskRate ?? 0)) + "/s")
+                } else {
+                    stat("Current Speed", job.status.active ? job.meter.currentSpeed : "—")
+                }
                 stat("On Disk", formattedSize(job.diskBytes))
             }
             if job.resumed {
@@ -222,11 +250,8 @@ struct TransferRow: View {
             }
             if showLog {
                 Divider()
-                ScrollView {
-                    Text((store.logs[job.id] ?? []).joined(separator: "\n").isEmpty ? "No output retained for this transfer." : (store.logs[job.id] ?? []).joined(separator: "\n"))
-                        .font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 120).padding(8).background(Color(nsColor: .textBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 4))
+                LiveTerminal(lines: store.logs[job.id] ?? [], active: job.status.active)
+
             }
         }.padding(12)
         .background(Color(nsColor: .controlBackgroundColor))
@@ -239,51 +264,123 @@ struct TransferRow: View {
     }
 }
 
+// The live log follows the last record rather than retaining a static scroll
+// position. Keep it compact so several sessions fit in one window.
+struct LiveTerminal: View {
+    let lines: [String]
+    let active: Bool
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView([.vertical, .horizontal]) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(lines.isEmpty ? (active ? "Waiting for cURL output…" : "No output retained after reopening.") : lines.joined(separator: "\n"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Color.clear.frame(height: 1).id("terminal-tail")
+                }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onAppear { proxy.scrollTo("terminal-tail", anchor: .bottomLeading) }
+            .onChange(of: lines) { _, _ in proxy.scrollTo("terminal-tail", anchor: .bottomLeading) }
+        }
+        .frame(height: 106)
+        .background(Color(nsColor: .textBackgroundColor))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color(nsColor: .separatorColor).opacity(0.55)))
+        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .accessibilityLabel("Live cURL terminal output")
+    }
+}
+
 struct AddTransfer: View {
     @ObservedObject var store: TransferStore
     @Binding var presented: Bool
     @State private var command = ""
     @State private var folder: URL = FileManager.default.homeDirectoryForCurrentUser
+    @State private var destinationPath = ""
+    @State private var verbose = true
     @State private var error: String? = nil
-    private var preview: DownloadSpec? { try? CurlCommand.parse(command, directory: folder) }
+
+    private var original: DownloadSpec? { try? CurlCommand.parse(command, directory: folder, verbose: verbose) }
+    private var suggestedFolder: URL { original?.destination.deletingLastPathComponent() ?? folder }
+    private var overrideFolder: URL? {
+        let trimmed = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+    private var validDestination: Bool { destinationPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || overrideFolder != nil }
+    private var preview: DownloadSpec? {
+        guard validDestination else { return nil }
+        return try? CurlCommand.parse(command, directory: folder, destinationFolder: overrideFolder, verbose: verbose)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("New transfer").font(.title2.weight(.semibold))
             TextEditor(text: $command).font(.system(size: 13, design: .monospaced))
                 .scrollContentBackground(.hidden).padding(6)
-                .frame(minHeight: 150).background(Color(nsColor: .textBackgroundColor))
+                .frame(height: 155).background(Color(nsColor: .textBackgroundColor))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
                 .accessibilityLabel("Paste curl command")
+                .onChange(of: command) { _, _ in error = nil }
             HStack {
                 Button("Paste from clipboard") {
                     command = NSPasteboard.general.string(forType: .string) ?? command
                     error = nil
                 }
                 Spacer()
-                Button("Choose folder…") { if let chosen = chooseFolder(folder) { folder = chosen } }
+                Toggle("Verbose cURL (-v)", isOn: $verbose).toggleStyle(.checkbox)
             }
-            Text("Working folder: " + folder.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Destination folder").font(.headline)
+                HStack {
+                    TextField(suggestedFolder.path, text: $destinationPath)
+                        .textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced))
+                        .accessibilityLabel("Destination folder")
+                        .onChange(of: destinationPath) { _, _ in error = nil }
+                    Button("Browse…") {
+                        if let chosen = chooseFolder(overrideFolder ?? suggestedFolder) { destinationPath = chosen.path }
+                    }
+                }
+                HStack {
+                    Text(destinationPath.isEmpty ? "Using the command's folder or default Downloads location." : "Overrides the command's output folder; keeps its filename.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if !destinationPath.isEmpty { Button("Reset") { destinationPath = "" }.buttonStyle(.link) }
+                }
+                if !validDestination { Text("Enter an absolute folder path (or ~/...).").font(.caption).foregroundStyle(.red) }
+            }
             if let spec = preview {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(spec.group).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    Text("Save as").font(.caption).foregroundStyle(.secondary)
                     Text(spec.destination.path).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    Text(spec.group).font(.caption).foregroundStyle(.secondary)
                     if spec.initialResume { Text("Resume existing file if present.").font(.caption).foregroundStyle(.orange) }
                 }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color(nsColor: .controlBackgroundColor)).cornerRadius(6)
-            } else {
-                Text("One HTTP(S) download per command. For relative paths, use the selected folder.")
-                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("Working directory: " + folder.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Change…") { if let chosen = chooseFolder(folder) { folder = chosen } }.buttonStyle(.link)
+            }
+            if verbose {
+                Text("Verbose output may contain request details. It is retained only in memory.").font(.caption).foregroundStyle(.secondary)
             }
             if let error = error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
                 Spacer()
                 Button("Cancel") { presented = false }.keyboardShortcut(.cancelAction)
                 Button("Start") {
-                    do { try store.add(command, in: folder); presented = false }
-                    catch { self.error = error.localizedDescription }
+                    do {
+                        guard validDestination else { throw CommandError("Enter an absolute destination folder.") }
+                        try store.add(command, in: folder, destinationFolder: overrideFolder, verbose: verbose)
+                        presented = false
+                    } catch { self.error = error.localizedDescription }
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !validDestination)
             }
-        }.padding(22).frame(width: 610)
+        }.padding(22).frame(width: 710)
             .onAppear { folder = store.directory }
     }
 }

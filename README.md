@@ -13,17 +13,17 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.0.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.0.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.1.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.1.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
 
 If the existing AirPunch notarization Keychain profile is accessible, substitute its name (for example `AirPunchNotary`) instead of creating another. The Developer ID identity is chosen from the local Keychain. If the profile doesn't exist, the watcher calls Apple's interactive credential-storage tool; supply the Apple ID, team and app-specific password directly to that prompt. Do not put them in this repo.
 
-The watcher stages and validates the source archive, runs offline tests, builds arm64 + x86_64, runs the native tests (including concurrent transfers, stop and HTTP Range resume with a loopback fixture), signs, notarizes and staples the app and DMG, creates a signed Sparkle appcast and updates, commits verified sources, pushes main + tag and publishes a GitHub release. The DMG appears in `dist/` after publication. Install the app once by opening the DMG and dragging the app to Applications.
+The watcher stages and validates the source archive, runs offline tests, builds arm64 + x86_64, runs the native tests (including live progress and verbose output before either concurrent transfer exits, destination override, stop and HTTP Range resume with a loopback fixture), signs, notarizes and staples the app and DMG, creates a signed Sparkle appcast and updates, commits verified sources, pushes main + tag and publishes a GitHub release. The DMG appears in `dist/` after publication. Install the app once by opening the DMG and dragging the app to Applications.
 
-The watcher intentionally refuses unexpected repo/branch, uncommitted edits (except the matching initial watcher), stale local main, overwritten unmanaged files, non-increasing build/version, broken archive hashes and inconsistent release assets. If the repo already has a README with more than a generated heading, back it up/resolve the conflict before processing; it will not silently overwrite it.
+The watcher intentionally refuses unexpected repo/branch, uncommitted edits (except the matching initial watcher), stale local main, overwritten unmanaged files, non-increasing build/version, broken archive hashes and inconsistent release assets. A clean, tracked initial README is automatically backed up in `.curl-manager-release/backups/` and remains recoverable from Git history before the release replaces it. No manual rename or placeholder commit is required. Uncommitted edits are still protected and must be committed or stashed first.
 
 ## Future releases
 
@@ -50,7 +50,7 @@ A failed package and its build log are retained under `updates/` and `.curl-mana
 
 ## Using the app
 
-Click **New transfer** (+), paste a command, pick the working folder and click Start. The session group is the hostname plus first directory in the URL. Multiple commands with the same group appear together; each command launches an independent process. The app remains running when the window closes; reopen it from the Dock. Quitting stops active transfers. Current terminal-window downloads are not imported automatically.
+Click **New transfer** (+), paste a command and choose the **Destination folder** by typing a path or using Browse. An explicit folder overrides the folder in -o (including absolute paths) but keeps the command filename. Leave the field empty to use the command destination or default working folder. The exact Save as path is visible before launch. The working directory remains independently configurable for relative input paths. The session group is the hostname plus first directory in the URL. Multiple commands with the same group appear together; each command launches an independent process. The app remains running when the window closes; reopen it from the Dock. Quitting stops active transfers. Current terminal-window downloads are not imported automatically.
 
 Examples (replace the sample URLs):
 
@@ -63,7 +63,7 @@ curl -L --retry 3 --limit-rate 10M -o dataset.tar.gz 'https://example.org/data/d
 
 A command can use quoted arguments and backslash-newline continuation. Relative output and input paths are interpreted in the selected working folder. If no -o is given, use the URL filename. The UI shows the actual destination before launch. It will not overwrite an existing regular file on initial start unless `-C -` is explicitly requested; use a different filename for a fresh transfer. Do not resume a file unless it belongs to the same unchanged resource and the server supports range requests. Restart from zero requires confirmation.
 
-The 12 cURL meter fields show actual values from stderr, not estimated network statistics. On Disk is filesystem size. With unknown lengths the bar is indeterminate. In resumed downloads, the native meter represents the remaining range; the disk-size field shows accumulated bytes. Raw terminal output is available in the row menu.
+The 12 cURL meter fields show actual values from stderr. Output is read immediately from the process pipe and the live panel is visible by default. Verbose (-v) is enabled by default and can be switched off for each command. The process PID, time since last output, elapsed clock and on-disk bytes update during a connection or stall, independent of cURL meter parsing. If native speed is not yet available, the UI labels its filesystem throughput estimate as Disk rate, not network speed. On Disk is filesystem size. With unknown lengths the bar is indeterminate. In resumed downloads, the native meter represents the remaining range; the disk-size field shows accumulated bytes. The live terminal follows the newest records and can be collapsed per row. Verbose request details may be sensitive; they are retained in memory only.
 
 ## Scope
 

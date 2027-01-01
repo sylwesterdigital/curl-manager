@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse, datetime, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
-WATCHER_VERSION="1.2.0"
+WATCHER_VERSION="1.2.1"
 SPARKLE_MARKER="app/scripts/sparkle-release.py"
 ROOT=Path(sys.argv[1]).resolve()
 STATE=ROOT/".curl-manager-release"
@@ -302,13 +302,30 @@ def check_ownership(source,manifest,old):
         if p.exists() and rel not in oldfiles:
             need(p.is_file(),f"Refusing to overwrite directory: {rel}")
             if digest(p)==sha:continue
-            # Accept the blank README created by GitHub when initializing the new repo.
-            if rel=="README.md" and p.read_text(errors="replace").strip().lower() in {"# curl-manager", "# curlmanager"}:continue
+            # A new GitHub repository can have an arbitrary initial README.
+            # A clean tracked README is safe to adopt because its bytes are
+            # preserved in Git and in a local backup before replacement.
+            if rel=="README.md" and old is None and git_file(head(),rel)==p.read_bytes():continue
             raise Failure(f"Refusing to overwrite an unmanaged file: {rel}")
     no_symlink_path(ROOT/"manifest.json")
     if not old and (ROOT/"manifest.json").exists():
         need((ROOT/"manifest.json").read_bytes()==(source/"manifest.json").read_bytes(),"Existing unmanaged manifest.json")
+def backup_initial_readme(source,manifest,old):
+    if old is not None or "README.md" not in manifest["files"]:return
+    original=git_file(head(),"README.md")
+    if original is None or hash_bytes(original)==manifest["files"]["README.md"]:return
+    folder=STATE/"backups"
+    no_symlink_path(folder)
+    folder.mkdir(parents=True,exist_ok=True)
+    path=folder/("README-before-bootstrap-"+hash_bytes(original)[:16]+".md")
+    no_symlink_path(path)
+    if path.exists():
+        need(path.is_file() and path.read_bytes()==original,"Existing README backup conflicts")
+    else:atomic(path,original)
+    log(f"Existing README preserved in Git history and {path.relative_to(ROOT)}")
+
 def install_source(source,manifest,old):
+    backup_initial_readme(source,manifest,old)
     for rel in sorted(set(old["files"] if old else {})-set(manifest["files"])):
         target=ROOT/rel;no_symlink_path(target)
         if target.is_file():target.unlink()
