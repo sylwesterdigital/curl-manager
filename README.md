@@ -13,8 +13,8 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.6.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.6.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.7.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.7.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
@@ -50,7 +50,7 @@ A failed package and its build log are retained under `updates/` and `.curl-mana
 
 ## Using the app
 
-Copy a curl command and press **Command-V** directly in the transfers window to open a prefilled creation dialog; or click **New transfer** (+) and paste the command. Review the command and choose the **Destination folder** by typing a path or using Browse. An explicit folder overrides the folder in -o (including absolute paths) but keeps the command filename. Leave the field empty to use the command destination or default working folder. The exact Save as path is visible before launch. The working directory remains independently configurable for relative input paths. The session group is the hostname plus first directory in the URL. Multiple commands with the same group appear together; each command launches an independent process. The app remains running when the window closes; reopen it from the Dock. Quitting stops active transfers. Current terminal-window downloads are not imported automatically.
+Copy a curl command and press **Command-V** directly in the transfers window to open a prefilled creation dialog; or click **New transfer** (+) and paste the command. Review the command and choose the **Destination folder** by typing a path or using Browse. An explicit folder overrides the folder in -o (including absolute paths) but keeps the command filename. Leave the field empty to use the command destination or default working folder. The exact Save as path is visible before launch. The working directory remains independently configurable for relative input paths. The session group is the hostname plus first directory in the URL. Every command launches an independent process; the list is globally sorted across groups. The app remains running when the window closes; reopen it from the Dock. Quitting stops active transfers. Current terminal-window downloads are not imported automatically.
 
 Examples (replace the sample URLs):
 
@@ -64,6 +64,10 @@ curl -L --retry 3 --limit-rate 10M -o dataset.tar.gz 'https://example.org/data/d
 A command can use quoted arguments and backslash-newline continuation. Relative output and input paths are interpreted in the selected working folder. If no -o is given, use the URL filename. The UI shows the actual destination before launch. It will not overwrite an existing regular file on initial start unless `-C -` is explicitly requested; use a different filename for a fresh transfer. Do not resume a file unless it belongs to the same unchanged resource and the server supports range requests. Restart from zero requires confirmation.
 
 Every transfer has a compact two-line row with a full-height tinted background showing progress, the file name, state, percentage, downloaded bytes, estimated total, speed, ETA and destination. Pause, Resume, Move & Resume, recovery and other actions are available in the three-dot menu. Paste only opens a draft; click Start to launch the transfer. Expand the details chevron for the 12 native cURL statistics and optional terminal output. Verbose output is opt-in. On resumed downloads, cURL reports the remaining request; overall file progress is estimated from the rounded transfer total plus the original byte offset and marked with ~. Unknown totals remain unknown. Logs remain in RAM.
+
+### Search, sorting and compact window
+
+Use the search field (Command-F) to match filenames, paths, source/group metadata or status; the status picker filters All, Active, Paused, Finished or Failed. Sort by date added, progress, speed or natural filename order, and reverse the direction with the adjacent button. Unknown percentages and unmeasured or inactive speeds remain last in both directions. The main and compact windows share the same list settings. Choose **Compact** or Command-Shift-M to open a separate small resizable window of stacked 25-point progress strips with the same per-transfer menu. The appearance menu supports System, Light and Dark; sort, direction and appearance are saved for future launches. Search and status filters are kept only for the current session.
 
 ## Scope
 

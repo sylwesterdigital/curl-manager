@@ -9,6 +9,7 @@ private func rejects(_ command: String, folder: URL) throws {
     throw CommandError("Unsafe or unsupported command accepted")
 }
 func runSelfTest() throws {
+    try runTransferListTests()
     let folder = URL(fileURLWithPath: "/tmp/example folder", isDirectory: true)
     let s = try CurlCommand.parse("curl -fL -C- -o 'hello world.zip' -H 'Authorization: Bearer secret' 'https://example.org/archive/test.zip?token=foo&x=1'", directory: folder)
     try check(s.group == "example.org/archive", "Grouping")
@@ -68,6 +69,53 @@ func runSelfTest() throws {
     var pending = MeterLines()
     _ = pending.feed(Data(("\r" + progress).utf8))
     try check(pending.pendingMeter?.percent == 41, "Complete meter without trailing newline")
+}
+
+private func runTransferListTests() throws {
+    try check(TransferMetrics.quantity("1.2M")! > TransferMetrics.quantity("950k")!, "Numeric speed units")
+    try check(TransferMetrics.quantity("0") == 0 && TransferMetrics.quantity("—") == nil, "Unknown speed")
+    try check(TransferMetrics.quantity("-1") == nil && TransferMetrics.quantity("NaN") == nil, "Invalid quantities")
+    func make(_ name: String, date: TimeInterval, status: TransferStatus, bytes: Int64,
+              total: String, speed: String) -> Transfer {
+        var job = Transfer(id: UUID(), group: "example.org", source: "example.org/" + name,
+                           path: "/tmp/list-tests/" + name, created: Date(timeIntervalSince1970: date), status: status)
+        job.diskBytes = bytes
+        job.meter.total = total
+        job.meter.currentSpeed = speed
+        return job
+    }
+    let first = make("Archive 10.zip", date: 20, status: .running, bytes: 800, total: "1000", speed: "950k")
+    let second = make("Archive 2.zip", date: 10, status: .running, bytes: 300, total: "1000", speed: "1.2M")
+    let paused = make("caf%C3%A9%20archive.zip", date: 30, status: .stopped, bytes: 400, total: "—", speed: "5M")
+    let complete = make("finished.zip", date: 5, status: .completed, bytes: 1000, total: "1000", speed: "3M")
+    let failed = make("error.zip", date: 40, status: .failed, bytes: 5, total: "—", speed: "—")
+    let jobs = [first, second, paused, complete, failed]
+    func list(_ sort: TransferSort, _ reversed: Bool = false, query: String = "", filter: TransferFilter = .all,
+              moving: [UUID: String] = [:], live: [UUID: LiveTransfer] = [:]) -> [UUID] {
+        TransferList.visible(jobs, live: live, moving: moving, query: query, filter: filter,
+                             sort: sort, reversed: reversed).map(\.id)
+    }
+    try check(list(.progress) == [complete.id, first.id, second.id, failed.id, paused.id], "Highest progress ordering")
+    try check(list(.progress, true) == [second.id, first.id, complete.id, failed.id, paused.id], "Lowest progress with unknown last")
+    try check(list(.speed) == [second.id, first.id, failed.id, paused.id, complete.id], "Fastest transfer numeric ordering")
+    try check(list(.speed, true) == [first.id, second.id, failed.id, paused.id, complete.id], "Slowest measurable transfer ordering")
+    try check(Array(list(.name, false, query: "ARCHIVE ").prefix(2)) == [second.id, first.id], "Natural filename order")
+    try check(Array(list(.name, true, query: "ARCHIVE ").suffix(2)) == [first.id, second.id], "Reverse filename order")
+    try check(list(.name, false, query: "CAFE ARCHIVE") == [paused.id], "Case and diacritic insensitive decoded filename search")
+    try check(list(.newest, false, query: "/TMP/LIST-TESTS", filter: .finished) == [complete.id], "Search combined with status")
+    try check(list(.newest, false, filter: .paused) == [paused.id], "Paused filter")
+    try check(list(.newest, false, filter: .failed) == [failed.id], "Failed filter")
+    try check(list(.newest, false, filter: .active, moving: [paused.id:"Moving"]) == [paused.id, first.id, second.id], "Active includes relocation")
+    try check(list(.newest, true).first == complete.id, "Oldest first")
+    var resumed = first
+    resumed.resumed = true; resumed.resumeOffset = 400; resumed.diskBytes = 700; resumed.meter.total = "600"
+    let metrics = TransferMetrics(job: resumed, live: nil)
+    try check(metrics.fullTotal == 1000 && abs((metrics.fraction ?? -1) - 0.7) < 0.00001, "Resumed transfer progress uses original offset")
+    let settings = TransferListSettings(defaults: nil)
+    settings.query = "archive"; settings.filter = .active
+    try check(settings.isFiltered, "Filter state")
+    settings.resetFilters()
+    try check(!settings.isFiltered && settings.query.isEmpty && settings.filter == .all, "Reset filters")
 }
 
 func runIntegrationTest(base: String) throws {

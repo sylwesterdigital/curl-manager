@@ -3,6 +3,7 @@ import AppKit
 
 extension Notification.Name {
     static let newTransfer = Notification.Name("curl-manager.new-transfer")
+    static let focusTransferSearch = Notification.Name("curl-manager.focus-search")
 }
 
 private func chooseFolder(_ current: URL) -> URL? {
@@ -19,67 +20,112 @@ private func formattedSize(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-enum TransferFilter: String, CaseIterable, Hashable {
-    case all = "All", active = "Active", finished = "Finished"
-}
-
-struct SessionGroup: Identifiable {
-    let id: String
-    let transfers: [Transfer]
-}
-
 struct Dashboard: View {
     @ObservedObject var store: TransferStore
-    @State private var filter: TransferFilter = .all
+    @ObservedObject var settings: TransferListSettings
+    let openCompact: () -> Void
     @State private var adding = false
     @State private var draftCommand = ""
     @State private var confirmingClear = false
+    @FocusState private var searchFocused: Bool
 
-    private var visible: [Transfer] {
-        store.jobs.filter {
-            switch filter {
-            case .all: return true
-            case .active: return $0.status.active
-            case .finished: return $0.status == .completed
-            }
-        }
-    }
-    private var groups: [SessionGroup] {
-        let grouped = Dictionary(grouping: visible, by: \.group)
-        return grouped.keys.sorted {
-            let left = grouped[$0]?.contains(where: { $0.status.active }) ?? false
-            let right = grouped[$1]?.contains(where: { $0.status.active }) ?? false
-            if left != right { return left }
-            return $0.localizedStandardCompare($1) == .orderedAscending
-        }.map { SessionGroup(id: $0, transfers: grouped[$0] ?? []) }
-    }
+    private var visible: [Transfer] { TransferList.visible(store, settings: settings) }
 
     private func openNewTransfer(command: String = "") {
         guard !adding else { return }
+        searchFocused = false
         draftCommand = command
         adding = true
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Transfers").font(.headline)
-                    HStack(spacing: 6) {
-                        Circle().fill(store.activeCount > 0 ? Color.green : Color.secondary).frame(width: 6, height: 6)
-                        Text("\(store.activeCount) active · \(store.jobs.filter { $0.status == .completed }.count) complete")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+    private var toolbar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Transfers").font(.headline)
+                HStack(spacing: 6) {
+                    Circle().fill(store.activeCount > 0 ? Color.green : Color.secondary).frame(width: 6, height: 6)
+                    Text("\(store.activeCount) active · \(store.jobs.filter { $0.status == .completed }.count) complete")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Menu {
+                Picker("Appearance", selection: $settings.appearance) {
+                    ForEach(TransferAppearance.allCases, id: \.self) { theme in
+                        Label(theme.rawValue, systemImage: theme.icon).tag(theme)
                     }
                 }
-                Spacer()
-                Picker("Filter", selection: $filter) {
-                    ForEach(TransferFilter.allCases, id: \.self) { f in Text(f.rawValue).tag(f) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 218)
-                Button { openNewTransfer() } label: {
-                    Label("New transfer", systemImage: "plus")
-                }.buttonStyle(.borderedProminent).keyboardShortcut("n", modifiers: .command)
-                    .help("New transfer (⌘N) · Paste command into this window (⌘V)")
-            }.padding(.horizontal, 12).padding(.vertical, 8)
+            } label: { Image(systemName: settings.appearance.icon) }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help("Appearance").accessibilityLabel("Appearance")
+            Button(action: openCompact) {
+                Label("Compact", systemImage: "rectangle.stack")
+            }.buttonStyle(.bordered).help("Open compact window (⌘⇧M)")
+                .accessibilityLabel("Open compact window")
+            Button { openNewTransfer() } label: {
+                Label("New transfer", systemImage: "plus")
+            }.buttonStyle(.borderedProminent).keyboardShortcut("n", modifiers: .command)
+                .help("New transfer (⌘N) · Paste command into this window (⌘V)")
+        }.padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    private var searchAndSort: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Search transfers", text: $settings.query)
+                    .textFieldStyle(.plain).focused($searchFocused)
+                    .accessibilityLabel("Search transfers")
+                    .onExitCommand { searchFocused = false }
+                if !settings.query.isEmpty {
+                    Button { settings.query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).help("Clear search").accessibilityLabel("Clear search")
+                }
+            }.padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(searchFocused ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: searchFocused ? 1.5 : 0.75))
+                .frame(minWidth: 145)
+            Picker("Status", selection: $settings.filter) {
+                ForEach(TransferFilter.allCases, id: \.self) { filter in Text(filter.rawValue).tag(filter) }
+            }.pickerStyle(.menu).labelsHidden().frame(width: 115)
+                .help("Filter by transfer status").accessibilityLabel("Filter by transfer status")
+            Picker("Sort by", selection: $settings.sort) {
+                ForEach(TransferSort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }
+            }.pickerStyle(.menu).labelsHidden().frame(width: 118)
+                .help("Sort transfers").accessibilityLabel("Sort transfers")
+            Button { settings.reversed.toggle() } label: {
+                Label(settings.sort.directionLabel(reversed: settings.reversed),
+                      systemImage: settings.sort.directionIcon(reversed: settings.reversed))
+            }.buttonStyle(.bordered).fixedSize()
+                .help("Reverse sort order").accessibilityLabel("Reverse sort order, \(settings.sort.directionLabel(reversed: settings.reversed))")
+        }.controlSize(.small).padding(.horizontal, 12).padding(.bottom, 8)
+    }
+
+    private func footer(visibleCount: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "folder").foregroundStyle(.secondary)
+            Button {
+                if let chosen = chooseFolder(store.directory) { store.directory = chosen }
+            } label: {
+                Text("Default folder: " + store.directory.path).lineLimit(1).truncationMode(.middle)
+            }.buttonStyle(.plain).help("Change default download folder")
+            Spacer()
+            if settings.isFiltered {
+                Text("\(visibleCount) of \(store.jobs.count)").monospacedDigit().foregroundStyle(.secondary)
+                Button("Clear filters") { settings.resetFilters() }.buttonStyle(.link)
+            }
+            Button("Pause all") { store.stopAll() }.disabled(store.activeCount == 0)
+            Button("Clear history") { confirmingClear = true }.disabled(!store.jobs.contains { $0.status == .completed })
+        }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
+    var body: some View {
+        let rows = visible
+        return VStack(spacing: 0) {
+            toolbar
+            searchAndSort
             Divider()
             if let error = store.storageError {
                 Text(error).font(.caption).foregroundStyle(.orange).padding(8)
@@ -91,49 +137,41 @@ struct Dashboard: View {
                     Button("Retry migration") { store.importHandoff() }
                 }.padding(8)
             }
-            if visible.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "arrow.down.circle").font(.system(size: 42, weight: .light)).foregroundStyle(.secondary)
-                    Text(store.jobs.isEmpty ? "No transfers" : "No matching transfers").font(.title3.weight(.medium))
-                    if store.jobs.isEmpty {
+            if rows.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: settings.isFiltered ? "magnifyingglass" : "arrow.down.circle")
+                        .font(.system(size: 34, weight: .light)).foregroundStyle(.secondary)
+                    Text(store.jobs.isEmpty ? "No transfers" : "No matching transfers").font(.headline)
+                    if settings.isFiltered {
+                        Button("Clear filters") { settings.resetFilters() }
+                    } else if store.jobs.isEmpty {
                         Text("Copy a curl command, then press ⌘V.").foregroundStyle(.secondary)
                         Button("New transfer") { openNewTransfer() }
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
+                    // A global flat order is essential for cross-host speed,
+                    // progress, and alphabetic sorting.
                     LazyVStack(alignment: .leading, spacing: 5) {
-                        ForEach(groups) { group in
-                            if group.transfers.count > 1 {
-                                Text(group.id).font(.caption).foregroundStyle(.secondary)
-                                    .lineLimit(1).truncationMode(.middle).padding(.top, 4)
-                            }
-                            ForEach(group.transfers) { job in
-                                TransferRow(job: job, store: store)
-                            }
+                        ForEach(rows) { job in
+                            TransferRow(job: job, store: store)
                         }
                     }.padding(10)
                 }
             }
             Divider()
-            HStack(spacing: 8) {
-                Image(systemName: "folder").foregroundStyle(.secondary)
-                Button {
-                    if let chosen = chooseFolder(store.directory) { store.directory = chosen }
-                } label: {
-                    Text("Default folder: " + store.directory.path).lineLimit(1).truncationMode(.middle)
-                }.buttonStyle(.plain).help("Change default download folder")
-                Spacer()
-                Button("Pause all") { store.stopAll() }.disabled(store.activeCount == 0)
-                Button("Clear history") { confirmingClear = true }.disabled(!store.jobs.contains { $0.status == .completed })
-            }.font(.caption).padding(.horizontal, 20).padding(.vertical, 10)
-        }.frame(minWidth: 780, minHeight: 260)
+            footer(visibleCount: rows.count)
+        }.frame(minWidth: 700, minHeight: 260)
         .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $adding, onDismiss: { draftCommand = "" }) {
             AddTransfer(store: store, presented: $adding, initialCommand: draftCommand)
         }
         .onReceive(NotificationCenter.default.publisher(for: .newTransfer)) { notification in
             openNewTransfer(command: notification.object as? String ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .focusTransferSearch)) { _ in
+            if !adding { searchFocused = true }
         }
         .alert("Clear finished transfer history?", isPresented: $confirmingClear) {
             Button("Clear history", role: .destructive) { store.clearFinished() }
@@ -142,9 +180,83 @@ struct Dashboard: View {
     }
 }
 
+// A second real window, not a screenshot or collapsed list. It observes
+// precisely the same store, search, filters, and sort order as the dashboard.
+struct CompactDashboard: View {
+    @ObservedObject var store: TransferStore
+    @ObservedObject var settings: TransferListSettings
+    let openFull: () -> Void
+    private var visible: [Transfer] { TransferList.visible(store, settings: settings) }
+
+    private var compactControls: some View {
+        Menu {
+            Picker("Status", selection: $settings.filter) {
+                ForEach(TransferFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Picker("Sort by", selection: $settings.sort) {
+                ForEach(TransferSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Button("Reverse order (\(settings.sort.directionLabel(reversed: settings.reversed)))") {
+                settings.reversed.toggle()
+            }
+            if settings.isFiltered { Button("Clear filters") { settings.resetFilters() } }
+            Divider()
+            Picker("Appearance", selection: $settings.appearance) {
+                ForEach(TransferAppearance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+        } label: { Image(systemName: "slider.horizontal.3") }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("Filters, sorting and appearance")
+            .accessibilityLabel("Compact window settings")
+    }
+
+    var body: some View {
+        let rows = visible
+        return VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Circle().fill(store.activeCount > 0 ? Color.green : Color.secondary).frame(width: 6, height: 6)
+                Text("\(store.activeCount) active").font(.caption.monospacedDigit())
+                if settings.isFiltered {
+                    Text("\(rows.count)/\(store.jobs.count)").font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary).help("Showing filtered transfers")
+                }
+                Spacer()
+                compactControls
+                Button(action: openFull) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                    .buttonStyle(.borderless).help("Open full transfers window")
+                    .accessibilityLabel("Open full transfers window")
+            }.padding(.horizontal, 9).padding(.vertical, 5).controlSize(.small)
+            Divider()
+            if let note = store.storageError ?? store.migrationError {
+                Text(note).font(.caption2).foregroundStyle(.orange)
+                    .lineLimit(2).help(note).padding(5)
+            }
+            if rows.isEmpty {
+                VStack(spacing: 5) {
+                    Text(store.jobs.isEmpty ? "No transfers" : "No matching transfers")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if settings.isFiltered {
+                        Button("Clear filters") { settings.resetFilters() }.controlSize(.small)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(rows) { job in
+                            TransferRow(job: job, store: store, compact: true)
+                        }
+                    }.padding(5)
+                }
+            }
+        }.frame(minWidth: 330, minHeight: 100)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
 struct TransferRow: View {
     let job: Transfer
     @ObservedObject var store: TransferStore
+    let compact: Bool
     @State private var showDetails = false
     @State private var showLog = false
     @State private var confirmingRestart = false
@@ -155,6 +267,13 @@ struct TransferRow: View {
     @State private var recoveryMoves = false
     @State private var recoveryRestarts = false
 
+    init(job: Transfer, store: TransferStore, compact: Bool = false) {
+        self.job = job
+        self.store = store
+        self.compact = compact
+    }
+
+    private var metrics: TransferMetrics { TransferMetrics(job: job, live: store.live[job.id]) }
     private var current: LiveTransfer? { store.live[job.id] }
     private var elapsed: String {
         if job.meter.spent != "—" && job.meter.spent != "--:--:--" { return job.meter.spent }
@@ -162,12 +281,7 @@ struct TransferRow: View {
         let sec = Int(sample.elapsed)
         return String(format: "%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60)
     }
-    private var speed: String {
-        guard job.status.active else { return "—" }
-        if job.meter.currentSpeed != "—" { return job.meter.currentSpeed + "B/s" }
-        if let sample = current { return formattedSize(Int64(sample.diskRate)) + "/s disk" }
-        return "—"
-    }
+    private var speed: String { metrics.speedText }
     private var tint: Color {
         switch job.status {
         case .running, .starting: return .accentColor
@@ -176,49 +290,10 @@ struct TransferRow: View {
         case .stopped, .interrupted, .stopping: return .orange
         }
     }
-    // Curl's meter is for the remaining request when resumed. Add the
-    // original byte offset to estimate total-file progress from its rounded total.
-    private var remainingTotal: Double? {
-        let value = job.meter.total
-        guard !value.isEmpty else { return nil }
-        let suffixes = ["k": 1, "K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6]
-        if let last = value.last, let exponent = suffixes[String(last)],
-           let count = Double(value.dropLast()), count > 0 {
-            let size = count * pow(1024.0, Double(exponent))
-            return size.isFinite && size < Double(Int64.max) ? size : nil
-        }
-        guard let size = Double(value), size > 0, size < Double(Int64.max) else { return nil }
-        return size
-    }
-    private var fullTotal: Double? {
-        if job.status == .completed { return Double(job.diskBytes) }
-        if let exact = job.expectedBytes { return Double(exact) }
-        guard let total = remainingTotal else { return nil }
-        if job.resumed && job.resumeOffset == nil { return nil }
-        let size = total + Double(job.resumeOffset ?? 0)
-        return size < Double(Int64.max) ? size : nil
-    }
-    private var fraction: Double? {
-        if job.status == .completed { return 1 }
-        if let total = fullTotal, total > 0 {
-            return min(0.999, max(0, Double(job.diskBytes) / total))
-        }
-        if !job.resumed { return job.meter.fraction }
-        return nil
-    }
-    private var percentage: String {
-        if job.status == .completed { return "100%" }
-        guard let value = fraction else { return "—" }
-        return (job.resumed && job.expectedBytes == nil ? "~" : "") + "\(Int(value * 100))%"
-    }
-    private var totalText: String {
-        guard let total = fullTotal else { return "?" }
-        return formattedSize(Int64(total))
-    }
-    private var status: String {
-        if let moving = store.moving[job.id] { return moving }
-        return job.status == .stopped || job.status == .interrupted ? "Paused" : job.status.label
-    }
+    private var fraction: Double? { metrics.fraction }
+    private var percentage: String { metrics.percentage }
+    private var totalText: String { metrics.totalText }
+    private var status: String { TransferList.statusLabel(job, moving: store.moving) }
     private func pickMove(resume: Bool = true) {
         if let chosen = chooseFolder(store.directory) {
             moveFolder = chosen; moveAndResume = resume; confirmingMove = true
@@ -279,7 +354,7 @@ struct TransferRow: View {
             Button("Remove from history", role: .destructive) { store.remove(job.id) }
                 .disabled(job.status.active || busy || job.pendingMove != nil)
         } label: {
-            Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .medium))
+            Image(systemName: "ellipsis.circle").font(.system(size: compact ? 12 : 15, weight: .medium))
         }.menuStyle(.borderlessButton).fixedSize()
             .accessibilityLabel("Actions for \(job.name)")
             .help("Transfer actions")
@@ -293,7 +368,7 @@ struct TransferRow: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
                 Circle().fill(tint).frame(width: 7, height: 7)
-                Text(job.name.removingPercentEncoding ?? job.name)
+                Text(job.displayName)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1).truncationMode(.middle).help(job.path)
                 Text(status).font(.caption.weight(.medium))
@@ -344,17 +419,42 @@ struct TransferRow: View {
             .background(TransferProgressSurface(fraction: fraction, tint: tint))
     }
 
+    private var compactSummary: some View {
+        HStack(spacing: 6) {
+            Circle().fill(tint).frame(width: 5, height: 5)
+                .accessibilityLabel(status)
+            Text(job.displayName)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1).truncationMode(.middle).help(job.path)
+            Spacer(minLength: 2)
+            if fraction == nil && job.status.active { ProgressView().controlSize(.mini) }
+            if hasNotice {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
+                    .foregroundStyle(.orange).help(job.message)
+            }
+            Text(percentage).font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .monospacedDigit().frame(width: 38, alignment: .trailing)
+                .accessibilityLabel("Progress \(percentage)")
+            actionsMenu
+        }.controlSize(.mini).padding(.horizontal, 6).padding(.vertical, 3)
+            .frame(height: 25)
+            .background(TransferProgressSurface(fraction: fraction, tint: tint))
+            .help(job.displayName + "\n" + status + " · " + formattedSize(job.diskBytes) + " / " + totalText + " · " + speed + "\n" + job.path + (job.message.isEmpty ? "" : "\n" + job.message))
+    }
+
     private var detailsPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 34), spacing: 8), count: compact ? 3 : 6),
+                      alignment: .leading, spacing: 5) {
                 stat("Request total", job.meter.total); stat("Received", job.meter.received)
                 stat("% received", job.meter.percentReceived); stat("Uploaded", job.meter.upload)
                 stat("% transferred", job.meter.percentXfer); stat("Avg download", job.meter.averageDownload)
-            }
-            HStack {
                 stat("Avg upload", job.meter.averageUpload); stat("Time total", job.meter.totalTime)
                 stat("Time spent", elapsed); stat("Time left", job.meter.left)
                 stat("Current speed", speed); stat("On disk", formattedSize(job.diskBytes))
+            }
+            if compact {
+                Text(job.path).font(.caption2).foregroundStyle(.secondary).lineLimit(2).help(job.path)
             }
             HStack {
                 if let sample = current {
@@ -364,7 +464,7 @@ struct TransferRow: View {
                 Spacer()
                 Button(showLog ? "Hide output" : "Terminal output") { showLog.toggle() }.controlSize(.small)
             }
-            if !job.message.isEmpty && !hasNotice {
+            if !job.message.isEmpty && (compact || !hasNotice) {
                 Text(job.message).font(.caption2).foregroundStyle(.secondary)
             }
             if showLog { LiveTerminal(lines: store.logs[job.id] ?? [], active: job.status.active) }
@@ -373,15 +473,15 @@ struct TransferRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            summary
+            if compact { compactSummary } else { summary }
             if showDetails {
                 Divider()
                 detailsPanel
             }
         }
         .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45)).allowsHitTesting(false))
+        .clipShape(RoundedRectangle(cornerRadius: compact ? 4 : 7))
+        .overlay(RoundedRectangle(cornerRadius: compact ? 4 : 7).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45)).allowsHitTesting(false))
         .sheet(isPresented: $recovering) {
             RecoverTransfer(job: job, store: store, moving: recoveryMoves, restarting: recoveryRestarts, presented: $recovering) {
                 if recoveryMoves { DispatchQueue.main.async { pickMove() } }

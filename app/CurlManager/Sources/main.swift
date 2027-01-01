@@ -7,7 +7,10 @@ import Sparkle
 
 final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
     private let store = TransferStore()
+    private let settings = TransferListSettings()
     private var window: NSWindow!
+    private var compactWindow: NSWindow?
+    private var appearanceObservation: AnyCancellable?
     private var observation: AnyCancellable?
     private var quitTimer: Timer?
     #if CURL_MANAGER_SPARKLE
@@ -21,9 +24,20 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.title = "curl-manager"
-        window.minSize = NSSize(width: 780, height: 260)
+        window.contentMinSize = NSSize(width: 700, height: 260)
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: Dashboard(store: store))
+        window.contentViewController = NSHostingController(rootView: Dashboard(
+            store: store, settings: settings, openCompact: { [weak self] in self?.showCompactWindow() }
+        ))
+        appearanceObservation = settings.$appearance.sink { appearance in
+            // Native controls, menu items, SwiftUI and sheets all follow the
+            // same appearance, including when the OS changes in System mode.
+            switch appearance {
+            case .system: NSApp.appearance = nil
+            case .light: NSApp.appearance = NSAppearance(named: .aqua)
+            case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+            }
+        }
         window.center()
         window.setFrameAutosaveName("curl-manager-compact-window")
         makeMenu()
@@ -71,15 +85,26 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         let paste = NSMenuItem(title: "Paste", action: #selector(pasteTransferOrText(_:)), keyEquivalent: "v")
         paste.target = self
         editMenu.insertItem(paste, at: 3)
+        editMenu.addItem(.separator())
+        let find = NSMenuItem(title: "Find Transfers…", action: #selector(focusSearch), keyEquivalent: "f")
+        find.target = self; editMenu.addItem(find)
         edit.submenu = editMenu; menu.addItem(edit)
+        let view = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        let compact = NSMenuItem(title: "Open Compact Window", action: #selector(showCompactWindow), keyEquivalent: "m")
+        compact.keyEquivalentModifierMask = [.command, .shift]
+        compact.target = self; viewMenu.addItem(compact)
+        view.submenu = viewMenu; menu.addItem(view)
         NSApp.mainMenu = menu
     }
     // Intercept the app's ordinary Edit > Paste shortcut only on the
     // dashboard. Text editors, transfer sheets, panels and other windows keep
     // their native paste behavior. No clipboard polling or global event tap.
     @objc private func pasteTransferOrText(_ sender: Any?) {
-        let textEditor = (window?.firstResponder as? NSTextView)?.isEditable == true
-        guard NSApp.keyWindow === window, window.attachedSheet == nil, NSApp.modalWindow == nil, !textEditor else {
+        guard let activeWindow = NSApp.keyWindow,
+              (activeWindow === window || activeWindow === compactWindow),
+              activeWindow.attachedSheet == nil, NSApp.modalWindow == nil,
+              (activeWindow.firstResponder as? NSTextView)?.isEditable != true else {
             NSApp.sendAction(NSSelectorFromString("paste:"), to: nil, from: sender)
             return
         }
@@ -88,7 +113,35 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
             NSSound.beep()
             return
         }
+        if activeWindow === compactWindow { showWindow() }
         NotificationCenter.default.post(name: .newTransfer, object: command)
+    }
+
+    @objc private func showCompactWindow() {
+        if compactWindow == nil {
+            let mini = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 240),
+                                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                backing: .buffered, defer: false)
+            mini.title = "curl-manager · Compact"
+            mini.contentMinSize = NSSize(width: 330, height: 100)
+            mini.isReleasedWhenClosed = false
+            mini.contentViewController = NSHostingController(rootView: CompactDashboard(
+                store: store, settings: settings, openFull: { [weak self] in self?.showWindow() }
+            ))
+            mini.center()
+            mini.setFrameAutosaveName("curl-manager-mini-window")
+            _ = mini.setFrameUsingName("curl-manager-mini-window")
+            compactWindow = mini
+        }
+        compactWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func focusSearch() {
+        showWindow()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .focusTransferSearch, object: nil)
+        }
     }
 
     @objc private func showWindow() {
