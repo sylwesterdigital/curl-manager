@@ -21,14 +21,41 @@ struct MigrationHandoff: Codable {
     let entries: [MigrationEntry]
 }
 
+// Fresh filesystem metadata, not cached URL resource values.
+struct MoveFileState: Codable, Equatable {
+    let size: Int64
+    let device: UInt64
+    let inode: UInt64
+    let modified: Date?
+}
+
+struct RenameSnapshot: Codable {
+    let state: MoveFileState
+    let sampleHash: String
+}
+
 enum VerifiedMove {
-    static func size(_ url: URL) throws -> Int64 {
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true, let size = values.fileSize else {
-            throw CommandError("The transfer file is not an ordinary file.")
+    static func state(_ url: URL) throws -> MoveFileState {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber,
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else {
+            throw CommandError("Source or destination is not an ordinary file.")
         }
-        return Int64(size)
+        return MoveFileState(size: size.int64Value, device: device.uint64Value,
+                             inode: inode.uint64Value, modified: attributes[.modificationDate] as? Date)
     }
+
+    static func size(_ url: URL) throws -> Int64 { try state(url).size }
+
+    static func sameVolume(_ a: URL, _ b: URL) -> Bool {
+        let fm = FileManager.default
+        guard let left = (try? fm.attributesOfItem(atPath: a.path))?[.systemNumber] as? NSNumber,
+              let right = (try? fm.attributesOfItem(atPath: b.path))?[.systemNumber] as? NSNumber else { return false }
+        return left == right
+    }
+
     static func hash(_ url: URL) throws -> SHA256Digest {
         let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
@@ -36,25 +63,79 @@ enum VerifiedMove {
         while let data = try input.read(upToCount: 4 * 1024 * 1024), !data.isEmpty { h.update(data: data) }
         return h.finalize()
     }
-    // Stop the writer before calling this. Move through an exclusive temporary
-    // path, fsync, verify and publish without replacing any destination file.
+
+    // The rename is atomic and moves the same file, not a byte copy. Capture
+    // fresh identity, size, mtime and three small samples for journal replay;
+    // some removable filesystems synthesize a new inode when moving a file.
+    static func snapshot(_ url: URL) throws -> RenameSnapshot {
+        let before = try state(url)
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        let sampleBytes: Int64 = 65536
+        let offsets = Array(Set([Int64(0), max(0, (before.size - sampleBytes) / 2), max(0, before.size - sampleBytes)])).sorted()
+        var h = SHA256()
+        for offset in offsets {
+            try input.seek(toOffset: UInt64(offset))
+            let count = Int(min(sampleBytes, before.size - offset))
+            var remaining = count
+            while remaining > 0 {
+                guard let bytes = try input.read(upToCount: remaining), !bytes.isEmpty else {
+                    throw CommandError("File changed while recording relocation identity.")
+                }
+                h.update(data: bytes); remaining -= bytes.count
+            }
+        }
+        guard try state(url) == before else { throw CommandError("File changed while recording relocation identity.") }
+        let digest = h.finalize().map { String(format: "%02x", $0) }.joined()
+        return RenameSnapshot(state: before, sampleHash: digest)
+    }
+
+    static func matches(_ url: URL, snapshot expected: RenameSnapshot) throws -> Bool {
+        let current = try snapshot(url)
+        return current.state.size == expected.state.size &&
+            current.state.device == expected.state.device &&
+            (current.state.inode == expected.state.inode || current.state.modified == expected.state.modified) &&
+            current.sampleHash == expected.sampleHash
+    }
+
+    // RENAME_EXCL (0x4) guarantees the target cannot be replaced. Some
+    // removable filesystems don't support this operation; use verified copy
+    // only when the OS explicitly reports that rename is unsupported.
+    static func renameExclusive(_ source: URL, to target: URL, expected: RenameSnapshot) throws -> Bool {
+        guard try matches(source, snapshot: expected) else { throw CommandError("Source changed before the atomic move.") }
+        let result = source.path.withCString { from in
+            target.path.withCString { to in Darwin.renamex_np(from, to, UInt32(4)) }
+        }
+        if result == 0 {
+            guard try matches(target, snapshot: expected) else {
+                throw CommandError("Rename succeeded but destination identity could not be verified; retry the pending move.")
+            }
+            return true
+        }
+        let code = errno
+        if code == EXDEV || code == ENOTSUP || code == EINVAL { return false }
+        throw CommandError("Atomic rename refused (errno \(code)); source preserved.")
+    }
+
+    // Cross-filesystem move: create an exclusive temporary file, fsync,
+    // verify each individual invariant, and publish without overwriting.
     static func copy(_ source: URL, to target: URL, progress: (Int64) -> Void) throws -> Int64 {
         let fm = FileManager.default
         guard !fm.fileExists(atPath: target.path),
               (try? fm.destinationOfSymbolicLink(atPath: target.path)) == nil else {
-            throw CommandError("A file already exists at the new destination.")
+            throw CommandError("Destination filename already exists; nothing overwritten.")
         }
         if !fm.fileExists(atPath: source.path) { return 0 }
-        let count = try size(source)
+        let initial = try state(source)
+        if let available = try? target.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+           Int64(available) < initial.size { throw CommandError("Insufficient destination space for verified copy.") }
         let tmp = target.deletingLastPathComponent().appendingPathComponent(".curl-manager-copy-" + UUID().uuidString)
-        // Exclusive creation prevents following an unexpected symlink.
         let fd = tmp.path.withCString { Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR)) }
-        guard fd >= 0 else { throw CommandError("Cannot create the destination copy.") }
+        guard fd >= 0 else { throw CommandError("Cannot create the destination copy (errno \(errno)).") }
         let out = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? out.close(); try? fm.removeItem(at: tmp) }
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
-        let initial = try source.resourceValues(forKeys: [.contentModificationDateKey])
         var h = SHA256(), written: Int64 = 0
         while let data = try input.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
             try out.write(contentsOf: data); h.update(data: data)
@@ -62,12 +143,23 @@ enum VerifiedMove {
         }
         try out.synchronize()
         try out.close()
-        let end = try source.resourceValues(forKeys: [.contentModificationDateKey])
-        guard written == count, try size(source) == count, initial.contentModificationDate == end.contentModificationDate,
-              written == (try size(tmp)), try hash(tmp) == h.finalize() else {
-            throw CommandError("Copy verification failed; original retained.")
+        guard written == initial.size else {
+            throw CommandError("Copied \(written) bytes, expected \(initial.size); source changed or read ended early.")
         }
-        // Foundation moveItem refuses an existing destination.
+        let current = try state(source)
+        guard current == initial else {
+            throw CommandError("Source file identity, length or modification time changed during the copy.")
+        }
+        let copied = try size(tmp)
+        guard copied == written else {
+            throw CommandError("Destination copy contains \(copied) bytes, expected \(written).")
+        }
+        guard try hash(tmp) == h.finalize() else {
+            throw CommandError("SHA-256 checksum mismatch in the destination copy.")
+        }
+        guard try state(source) == initial else {
+            throw CommandError("Source changed during destination checksum verification.")
+        }
         try fm.moveItem(at: tmp, to: target)
         return written
     }
@@ -280,4 +372,5 @@ struct MoveIntent: Codable {
     let volumeUUID: String?
     let resume: Bool
     var sourceVolumeUUID: String? = nil
+    var renameSnapshot: RenameSnapshot? = nil
 }

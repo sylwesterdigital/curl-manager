@@ -208,6 +208,44 @@ func runIntegrationTest(base: String) throws {
     try wait("interrupted relocation replay") { replayStore.jobs.first?.path == replayTarget.path && replayStore.jobs.first?.pendingMove == nil && !replayStore.isMigrating }
     let replayBytes = try Data(contentsOf: replayTarget)
     try check(replayBytes == replayData && !fm.fileExists(atPath: replayOriginal.path), "Journal replay lost partial bytes")
+    // Same-volume rename avoids a full copy. Journal replay also works when
+    // the OS rename succeeds immediately before the history commit.
+    let atomicOriginal = folder.appendingPathComponent("atomic.bin")
+    let atomicTarget = movedFolder.appendingPathComponent("atomic.bin")
+    try replayData.write(to: atomicOriginal)
+    let snapshot = try VerifiedMove.snapshot(atomicOriginal)
+    var atomic = Transfer(id: UUID(), group: legacySpec.group, source: legacySpec.sourceLabel,
+                          path: atomicOriginal.path, created: Date(), status: .stopped)
+    atomic.diskBytes = Int64(replayData.count)
+    atomic.pendingMove = MoveIntent(source: atomicOriginal.path, destination: atomicTarget.path, volumeUUID: nil,
+                                   resume: false, renameSnapshot: snapshot)
+    let atomicHistory = history.deletingLastPathComponent().appendingPathComponent("atomic.json")
+    try JSONEncoder().encode([atomic]).write(to: atomicHistory)
+    // Simulate crash after a native same-volume rename.
+    try fm.moveItem(at: atomicOriginal, to: atomicTarget)
+    let atomicStore = TransferStore(historyOverride: atomicHistory, directoryOverride: folder, commandVault: vault)
+    atomicStore.recoverPendingMoves()
+    try wait("atomic rename replay") { atomicStore.jobs.first?.path == atomicTarget.path && atomicStore.jobs.first?.pendingMove == nil && !atomicStore.isMigrating }
+    let atomicBytes = try Data(contentsOf: atomicTarget)
+    try check(atomicBytes == replayData && !fm.fileExists(atPath: atomicOriginal.path), "Renamed file was not recovered")
+    // Existing destination must never be overwritten by the exclusive rename.
+    let collisionSource = folder.appendingPathComponent("collision-source.bin")
+    let collisionTarget = folder.appendingPathComponent("collision-target.bin")
+    try replayData.write(to: collisionSource)
+    try wrongBytes.write(to: collisionTarget)
+    let collisionSnapshot = try VerifiedMove.snapshot(collisionSource)
+    do {
+        let renamed = try VerifiedMove.renameExclusive(collisionSource, to: collisionTarget, expected: collisionSnapshot)
+        try check(!renamed, "Exclusive rename overwrote an existing file")
+    } catch { /* expected collision refusal */ }
+    let collisionBytes = try Data(contentsOf: collisionTarget)
+    let sourceBytes = try Data(contentsOf: collisionSource)
+    try check(collisionBytes == wrongBytes && sourceBytes == replayData, "Collision damaged source or destination")
+    // Exercise the cross-volume copy code even on single-volume test runners.
+    let verifiedCopy = folder.appendingPathComponent("verified-copy.bin")
+    let copied = try VerifiedMove.copy(collisionSource, to: verifiedCopy) { _ in }
+    let copiedBytes = try Data(contentsOf: verifiedCopy)
+    try check(copied == Int64(replayData.count) && copiedBytes == replayData, "Verified copy bytes differ")
     // The update checkpoint contains IDs only, and restarts exactly the active
     // transfer with its existing partial file on the next launch.
     try saved.add("curl --noproxy '*' --limit-rate 64k -o checkpoint.bin '\(base)/fixture.bin'", in: folder, verbose: false)

@@ -25,6 +25,19 @@ class DurableStateTests(unittest.TestCase):
         self.assertLess(copy.index("self.persist()"), copy.index("self.fm.removeItem(at: original)"))
         self.assertLess(copy.index("self.fm.removeItem(at: original)"), copy.index("self.resume(id)"))
 
+    def test_atomic_rename_is_journaled_and_exclusive(self):
+        store = (ROOT / "Store.swift").read_text()
+        move = store.split("private func beginMove", 1)[1].split("// The one-time bridge", 1)[0]
+        self.assertLess(move.index("intent.renameSnapshot = try VerifiedMove.snapshot"), move.index("update(id) { $0.pendingMove = recorded }"))
+        self.assertLess(move.index("update(id) { $0.pendingMove = recorded }"), move.index("persist()"))
+        self.assertLess(move.index("persist()"), move.index("VerifiedMove.renameExclusive"))
+        self.assertLess(move.index("VerifiedMove.renameExclusive"), move.index("VerifiedMove.copy"))
+        migration = (ROOT / "Migration.swift").read_text()
+        self.assertIn("Darwin.renamex_np(from, to, UInt32(4))", migration)
+        self.assertIn("SHA-256 checksum mismatch", migration)
+        self.assertIn("Source file identity, length or modification time changed", migration)
+        self.assertIn("Destination copy contains", migration)
+
     def test_recovery_checks_range_and_bytes(self):
         source = (ROOT / "Migration.swift").read_text()
         self.assertIn("http.statusCode == 206", source)

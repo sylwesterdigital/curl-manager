@@ -13,8 +13,8 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.4.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.4.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.5.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.5.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
@@ -88,7 +88,7 @@ For future release generation, bump `app/Version.xcconfig` marketing version and
 
 ## Move & Resume
 
-Choose **Move & Resume** even on a legacy row whose original command was lost. Select the destination; the app journals the relocation, pauses the writer if needed, copies and verifies the partial file, commits the new path and releases the original copy when safe. Only then does it resume or try to recover the source automatically. If recovery cannot verify the saved URL and bytes, the download remains paused at the new location. The row menu also offers Move without resuming, Retry Move after an interrupted relocation, and Reconnect source. A recorded volume UUID and mounted-folder checks prevent a missing external drive from being silently replaced by an internal-drive path. Interrupted copies are replayed on launch; mismatched destination files are never overwritten.
+Choose **Move & Resume** even on a legacy row whose original command was lost. Select the destination; the app journals the relocation and pauses the writer if needed. On the same mounted filesystem it uses an exclusive atomic rename with a recorded file identity. On different volumes, or when the filesystem cannot perform an exclusive rename, it copies and verifies all bytes, commits the new path, and releases the original copy when safe. Only then does it resume or try to recover the source automatically. If recovery cannot verify the saved URL and bytes, the download remains paused at the new location. The row menu also offers Move without resuming, Retry Move after an interrupted relocation, and Reconnect source. A recorded volume UUID and mounted-folder checks prevent a missing external drive from being silently replaced by an internal-drive path. Interrupted copies are replayed on launch; mismatched destination files are never overwritten.
 
 ### Upgrade from 0.1.2 and earlier with active downloads
 

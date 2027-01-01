@@ -458,7 +458,8 @@ final class TransferStore: ObservableObject {
                   !moveTargets.values.contains(target) else {
                 throw CommandError("Choose a different folder with no existing file of that name.")
             }
-            if let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+            if !VerifiedMove.sameVolume(original.deletingLastPathComponent(), folder),
+               let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
                Int64(available) < diskSize(job.path) {
                 throw CommandError("Not enough free space in the destination folder.")
             }
@@ -490,6 +491,11 @@ final class TransferStore: ObservableObject {
     func cancelPendingMove(_ id: UUID) {
         guard let job = jobs.first(where: { $0.id == id }), job.pendingMove != nil,
               !job.status.active, moving[id] == nil else { return }
+        if let intent = job.pendingMove, job.path == intent.source,
+           !fm.fileExists(atPath: intent.source), fm.fileExists(atPath: intent.destination) {
+            update(id) { $0.message = "File may already have moved. Retry Move to commit its destination." }
+            persist(); return
+        }
         update(id) { $0.pendingMove = nil; $0.message = "Relocation cancelled; existing files retained." }
         persist()
     }
@@ -500,7 +506,7 @@ final class TransferStore: ObservableObject {
     }
     private func beginMove(_ id: UUID) {
         guard let target = moveTargets[id], let job = jobs.first(where: { $0.id == id }),
-              let intent = job.pendingMove, processes[id] == nil else { return }
+              var intent = job.pendingMove, processes[id] == nil else { return }
         let original = URL(fileURLWithPath: intent.source)
         let alreadyCommitted = job.path == target.path
         let wasComplete = job.status == .completed
@@ -511,16 +517,30 @@ final class TransferStore: ObservableObject {
             try checkVolume(target.deletingLastPathComponent(), expected: intent.volumeUUID)
             if !alreadyCommitted {
                 try checkVolume(original.deletingLastPathComponent(), expected: intent.sourceVolumeUUID ?? job.volumeUUID)
-                guard diskSize(original.path) >= job.diskBytes else {
+                let renameAlreadyDone = intent.renameSnapshot != nil &&
+                    !fm.fileExists(atPath: original.path) && fm.fileExists(atPath: target.path)
+                guard renameAlreadyDone || diskSize(original.path) >= job.diskBytes else {
                     throw CommandError("Original partial file is missing or shorter than recorded.")
+                }
+                if !renameAlreadyDone, intent.renameSnapshot == nil,
+                   fm.fileExists(atPath: original.path), !fm.fileExists(atPath: target.path),
+                   VerifiedMove.sameVolume(original.deletingLastPathComponent(), target.deletingLastPathComponent()) {
+                    intent.renameSnapshot = try VerifiedMove.snapshot(original)
+                    let recorded = intent
+                    update(id) { $0.pendingMove = recorded }
+                    persist()
+                    guard storageError == nil else {
+                        throw CommandError("Could not journal the atomic rename; original file retained.")
+                    }
                 }
             }
         } catch { moveFailed(id, error.localizedDescription); return }
-        moving[id] = "Copying and verifying partial file…"
+        let recordedIntent = intent
+        moving[id] = recordedIntent.renameSnapshot == nil ? "Copying and verifying partial file…" : "Moving on the same volume…"
         DispatchQueue.global(qos: .utility).async { [weak self] in
             do {
                 let fm = FileManager.default
-                let initial = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
+                let initial = try? VerifiedMove.state(original)
                 var size: Int64
                 if fm.fileExists(atPath: target.path) {
                     // Replay after a crash between the copy and path commit.
@@ -531,11 +551,18 @@ final class TransferStore: ObservableObject {
                               try VerifiedMove.hash(original) == VerifiedMove.hash(target) else {
                             throw CommandError("Existing destination does not match original; both files retained.")
                         }
+                    } else if let snapshot = recordedIntent.renameSnapshot {
+                        guard try VerifiedMove.matches(target, snapshot: snapshot) else {
+                            throw CommandError("Renamed destination does not match journaled file identity; data retained.")
+                        }
                     } else if !alreadyCommitted || size != job.diskBytes {
                         throw CommandError("Cannot verify interrupted relocation; files retained.")
                     }
                 } else if alreadyCommitted {
                     throw CommandError("Committed destination is unavailable.")
+                } else if let snapshot = recordedIntent.renameSnapshot,
+                          try VerifiedMove.renameExclusive(original, to: target, expected: snapshot) {
+                    size = snapshot.state.size
                 } else {
                     var last = Date.distantPast
                     size = try VerifiedMove.copy(original, to: target) { copied in
@@ -551,15 +578,15 @@ final class TransferStore: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
                     do {
-                        try self.checkVolume(target.deletingLastPathComponent(), expected: intent.volumeUUID)
+                        try self.checkVolume(target.deletingLastPathComponent(), expected: recordedIntent.volumeUUID)
                         if verifiedSize > 0 { guard try VerifiedMove.size(target) == verifiedSize else { throw CommandError("Verified destination changed.") } }
                     } catch { self.moveFailed(id, error.localizedDescription); return }
                     // Commit the authoritative path independently of Keychain.
-                    self.update(id) { $0.path = target.path; $0.volumeUUID = intent.volumeUUID; $0.diskBytes = verifiedSize; $0.message = "Verified destination." }
+                    self.update(id) { $0.path = target.path; $0.volumeUUID = recordedIntent.volumeUUID; $0.diskBytes = verifiedSize; $0.message = "Verified destination." }
                     self.persist()
                     guard self.storageError == nil else {
                         self.update(id) { $0.path = job.path; $0.volumeUUID = job.volumeUUID; $0.diskBytes = job.diskBytes }
-                        self.moveFailed(id, "Could not commit new path; original retained."); return
+                        self.moveFailed(id, "Could not commit new path; file retained at original or destination. Retry Move."); return
                     }
                     // If a command is available, update its cache; a stale
                     // cached path is okay because history is authoritative.
@@ -570,20 +597,18 @@ final class TransferStore: ObservableObject {
                     }
                     var retained = false
                     if self.fm.fileExists(atPath: original.path) {
-                        let current = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
-                        // Require size/mtime and file identity before deletion.
-                        let sameIdentity = (initial?.fileResourceIdentifier as? NSObject) == (current?.fileResourceIdentifier as? NSObject)
-                        let originalVolumeOK = (try? self.checkVolume(original.deletingLastPathComponent(), expected: intent.sourceVolumeUUID)) != nil
+                        let current = try? VerifiedMove.state(original)
+                        // Require fresh size, inode, device and mtime before deletion.
+                        let originalVolumeOK = (try? self.checkVolume(original.deletingLastPathComponent(), expected: recordedIntent.sourceVolumeUUID)) != nil
                         if originalVolumeOK, (try? VerifiedMove.size(target)) == verifiedSize,
-                           initial?.contentModificationDate == current?.contentModificationDate,
-                           initial?.fileSize == current?.fileSize, sameIdentity {
+                           let initial = initial, current == initial {
                             do { try self.fm.removeItem(at: original) } catch { retained = true }
                         } else { retained = true }
                     }
                     self.update(id) { $0.pendingMove = nil; $0.message = retained ? "Moved; original retained for safety." : "Moved to destination." }
                     self.persist()
                     self.moveTargets[id] = nil; self.moving[id] = nil
-                    if intent.resume && !wasComplete { self.resume(id) }
+                    if recordedIntent.resume && !wasComplete { self.resume(id) }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in

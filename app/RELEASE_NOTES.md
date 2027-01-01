@@ -1,9 +1,8 @@
-# curl-manager 0.1.4
+# curl-manager 0.1.5
 
-- Move & Resume no longer requires an original command before choosing a folder or moving the partial file. Move without resuming is also available.
-- Automatic legacy recovery reconstructs a candidate HTTPS URL from the saved host/path and verifies every existing byte using a bounded Range response. Invalid, unauthorized, or mismatched sources never append bytes. Missing query parameters and credentials cannot be reconstructed; use Reconnect only when required.
-- Store the verified source in Keychain before launching; retain an HTTP If-Range validator when available and check the resulting full size.
-- Commit job metadata before launching a writer. The history path is authoritative even if a cached Keychain command has an older destination.
-- Journal relocation intent before stopping/copying; replay interrupted copies without overwriting either file. Release the old file only after verification and committed destination.
-- Verify destination folder/mount and recorded volume UUID before writing; do not recreate a missing external-volume folder on the laptop SSD.
-- Native integration coverage: bounded byte-range verification, source mismatch without corrupting a partial, relocation without a command, interrupted-copy replay, existing concurrent downloads and update checkpoints.
+- Moving a file between directories on the same mounted filesystem uses an exclusive atomic rename, avoiding a full temporary duplicate, copy and checksum pass.
+- Journal the source identity before rename and recover a committed rename if interrupted before updating transfer history.
+- If the filesystem does not support the exclusive rename, or the target is on a different filesystem, fall back to a fully verified copy with fresh filesystem metadata.
+- Report exact verification failures: source size/identity/mtime change, incomplete reads, destination size mismatch, SHA-256 mismatch, insufficient space or filesystem refusal.
+- Preserve the existing destination on collision; original or renamed data is retained on failure.
+- Added native tests for interrupted atomic rename, destination collision, and verified copy. Previous durable state and automatic legacy recovery remain unchanged.
