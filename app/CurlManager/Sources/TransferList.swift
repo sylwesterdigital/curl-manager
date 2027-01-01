@@ -35,10 +35,11 @@ enum TransferAppearance: String, CaseIterable, Hashable {
     }
 }
 
-// Shared by the main and compact windows. Only presentation preferences are
-// persisted. Search text and status filtering are session-local.
+// Shared by the full and compact layouts of the same window. Only appearance
+// and ordering preferences persist; search, filtering and compact mode are session-local.
 final class TransferListSettings: ObservableObject {
     private let defaults: UserDefaults?
+    @Published var compactMode = false
     @Published var query = ""
     @Published var filter: TransferFilter = .all
     @Published var sort: TransferSort {

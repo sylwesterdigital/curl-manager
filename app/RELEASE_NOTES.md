@@ -1,9 +1,6 @@
-# curl-manager 0.1.7
+# curl-manager 0.1.8
 
-- Global live search over displayed filenames, paths, source/group metadata and status, with case- and diacritic-insensitive matching. Combine search with All, Active, Paused, Finished and Failed filters.
-- Reversible live sorting by date added, full-file progress, transfer speed and natural alphabetic filename order. Unknown progress or unmeasured/inactive speeds sort last in both directions. Numeric sort accounts for curl's abbreviated binary units and resumed byte offsets.
-- Light, Dark and System appearance preferences apply to native controls, sheets and both windows.
-- Open a separate resizable compact window with the toolbar button or Command-Shift-M. It shows the same filtered and sorted transfers as 25-point progress strips, with the same three-dot actions; the full dashboard can remain open or be closed.
-- Command-F focuses the main search field. Pasting a curl command into either dashboard opens the existing creation sheet in the full window, without interfering with text-field paste.
-- Sort, direction and appearance persist. Search text and status filters are shared in memory and reset on relaunch. Existing transfer state, migration and update behavior is unchanged.
-- Native model tests for filtering, sorting, case/diacritic-insensitive search, unknown values and resumed metrics; offline UI wiring tests.
+- Compact is now an in-place presentation toggle of the existing transfers window. It never creates a second dashboard window.
+- The existing window shrinks to a small resizable stack of 25-point progress strips and restores its previous full-size frame on expansion. Compact resizing no longer overwrites the saved full window dimensions.
+- Toggle using Compact, the expand icon, or Command-Shift-M. Command-F, Command-N and a valid pasted curl command restore the full layout in the same window.
+- The same transfer store, live processes, filters, sorting and appearance remain in use. No changes to transfer execution, migration, or update handoff.

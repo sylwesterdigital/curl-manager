@@ -8,8 +8,11 @@ class DashboardTests(unittest.TestCase):
     def test_clipboard_only_explicit_dashboard_paste(self):
         main = (ROOT / "main.swift").read_text()
         self.assertIn('action: #selector(pasteTransferOrText(_:)), keyEquivalent: "v"', main)
-        paste = main.split("private func pasteTransferOrText", 1)[1].split("@objc private func showCompactWindow", 1)[0]
-        self.assertIn("activeWindow === window || activeWindow === compactWindow", paste)
+        paste = main.split("private func pasteTransferOrText", 1)[1].split("@objc private func toggleCompactMode", 1)[0]
+        self.assertIn("activeWindow === window", paste)
+        self.assertNotIn("compactWindow", paste)
+        self.assertLess(paste.index("CurlCommand.clipboardCommand(text)"), paste.index("showFullWindow()"))
+        self.assertLess(paste.index("showFullWindow()"), paste.index("post(name: .newTransfer, object: command)"))
         self.assertIn("activeWindow.attachedSheet == nil", paste)
         self.assertIn("NSApp.modalWindow == nil", paste)
         self.assertIn('NSApp.sendAction(NSSelectorFromString("paste:")', paste)
@@ -56,12 +59,39 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("measurements[left.id]?.speedBytes", model)
         self.assertIn("case (nil, _): return .orderedDescending", model)
 
-    def test_separate_compact_window_and_theme(self):
+    def test_compact_toggles_the_same_window_and_restores_frame(self):
         main = (ROOT / "main.swift").read_text()
         dashboard = (ROOT / "Dashboard.swift").read_text()
-        self.assertIn("private var compactWindow: NSWindow?", main)
-        self.assertIn("rootView: CompactDashboard(", main)
-        self.assertIn('setFrameAutosaveName("curl-manager-mini-window")', main)
+        model = (ROOT / "TransferList.swift").read_text()
+        self.assertEqual(main.count("NSWindow(contentRect:"), 1)
+        self.assertEqual(main.count("NSHostingController(rootView:"), 1)
+        self.assertNotIn("compactWindow", main)
+        self.assertIn("@Published var compactMode = false", model)
+        self.assertIn("if settings.compactMode {", dashboard)
+        self.assertIn("CompactDashboard(store: store, settings: settings, openFull: toggleCompact)", dashboard)
+        self.assertIn("fullDashboard(rows: visible)", dashboard)
+        toggle = main.split("private func setCompactMode", 1)[1].split("private func showFullWindow", 1)[0]
+        collapse, expand = toggle.split("if compact {", 1)[1].split("} else {", 1)
+        self.assertLess(collapse.index("fullFrame = window.frame"), collapse.index("window.setFrame(target"))
+        self.assertLess(collapse.index("window.saveFrame(usingName:"), collapse.index('window.setFrameAutosaveName("")'))
+        self.assertLess(collapse.index('window.setFrameAutosaveName("")'), collapse.index("window.setFrame(target"))
+        self.assertIn("NSSize(width: 330, height: 100)", collapse)
+        self.assertIn("settings.compactMode = true", collapse)
+        self.assertIn("settings.compactMode = false", expand)
+        self.assertIn("NSSize(width: 700, height: 260)", expand)
+        self.assertLess(expand.index("window.setFrame(previous"), expand.index("window.setFrameAutosaveName(fullFrameAutosaveName)"))
+        self.assertIn("hosting.sizingOptions = []", main)
+        self.assertIn("setCompactMode(!settings.compactMode)", main)
+        self.assertNotIn("store.stop", toggle)
+        self.assertNotIn("store.resume", toggle)
+        self.assertIn("showFullWindow() else { return }", main.split("private func focusSearch()", 1)[1].split("private func showWindow()", 1)[0])
+        self.assertIn("showFullWindow() else { return }", main.split("private func newTransfer()", 1)[1].split("#if", 1)[0])
+        self.assertIn('title: "Compact Mode", action: #selector(toggleCompactMode)', main)
+        self.assertIn("compactMenuItem?.state = compact ? .on : .off", main)
+
+    def test_compact_strips_and_theme(self):
+        main = (ROOT / "main.swift").read_text()
+        dashboard = (ROOT / "Dashboard.swift").read_text()
         compact = dashboard.split("struct CompactDashboard: View", 1)[1].split("struct TransferRow:", 1)[0]
         self.assertIn("TransferRow(job: job, store: store, compact: true)", compact)
         self.assertIn("LazyVStack(spacing: 2)", compact)

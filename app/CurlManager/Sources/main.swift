@@ -9,7 +9,10 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
     private let store = TransferStore()
     private let settings = TransferListSettings()
     private var window: NSWindow!
-    private var compactWindow: NSWindow?
+    private let fullFrameAutosaveName = "curl-manager-compact-window"
+    private var fullFrame: NSRect?
+    private var compactSize: NSSize?
+    private var compactMenuItem: NSMenuItem?
     private var appearanceObservation: AnyCancellable?
     private var observation: AnyCancellable?
     private var quitTimer: Timer?
@@ -26,9 +29,13 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         window.title = "curl-manager"
         window.contentMinSize = NSSize(width: 700, height: 260)
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: Dashboard(
-            store: store, settings: settings, openCompact: { [weak self] in self?.showCompactWindow() }
+        let hosting = NSHostingController(rootView: Dashboard(
+            store: store, settings: settings, toggleCompact: { [weak self] in self?.toggleCompactMode() }
         ))
+        // The window owns its size constraints; switching SwiftUI layouts
+        // must not introduce an independent hosting-controller minimum size.
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
         appearanceObservation = settings.$appearance.sink { appearance in
             // Native controls, menu items, SwiftUI and sheets all follow the
             // same appearance, including when the OS changes in System mode.
@@ -39,7 +46,8 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
             }
         }
         window.center()
-        window.setFrameAutosaveName("curl-manager-compact-window")
+        window.setFrameAutosaveName(fullFrameAutosaveName)
+        _ = window.setFrameUsingName(fullFrameAutosaveName)
         makeMenu()
         observation = store.$jobs.sink { jobs in
             let n = jobs.filter { $0.status.active }.count
@@ -91,9 +99,10 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         edit.submenu = editMenu; menu.addItem(edit)
         let view = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        let compact = NSMenuItem(title: "Open Compact Window", action: #selector(showCompactWindow), keyEquivalent: "m")
+        let compact = NSMenuItem(title: "Compact Mode", action: #selector(toggleCompactMode), keyEquivalent: "m")
         compact.keyEquivalentModifierMask = [.command, .shift]
         compact.target = self; viewMenu.addItem(compact)
+        compactMenuItem = compact
         view.submenu = viewMenu; menu.addItem(view)
         NSApp.mainMenu = menu
     }
@@ -102,7 +111,7 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
     // their native paste behavior. No clipboard polling or global event tap.
     @objc private func pasteTransferOrText(_ sender: Any?) {
         guard let activeWindow = NSApp.keyWindow,
-              (activeWindow === window || activeWindow === compactWindow),
+              activeWindow === window,
               activeWindow.attachedSheet == nil, NSApp.modalWindow == nil,
               (activeWindow.firstResponder as? NSTextView)?.isEditable != true else {
             NSApp.sendAction(NSSelectorFromString("paste:"), to: nil, from: sender)
@@ -113,32 +122,72 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
             NSSound.beep()
             return
         }
-        if activeWindow === compactWindow { showWindow() }
-        NotificationCenter.default.post(name: .newTransfer, object: command)
+        guard showFullWindow() else { return }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .newTransfer, object: command)
+        }
     }
 
-    @objc private func showCompactWindow() {
-        if compactWindow == nil {
-            let mini = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 240),
-                                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                backing: .buffered, defer: false)
-            mini.title = "curl-manager · Compact"
-            mini.contentMinSize = NSSize(width: 330, height: 100)
-            mini.isReleasedWhenClosed = false
-            mini.contentViewController = NSHostingController(rootView: CompactDashboard(
-                store: store, settings: settings, openFull: { [weak self] in self?.showWindow() }
-            ))
-            mini.center()
-            mini.setFrameAutosaveName("curl-manager-mini-window")
-            _ = mini.setFrameUsingName("curl-manager-mini-window")
-            compactWindow = mini
+    @objc private func toggleCompactMode() {
+        guard setCompactMode(!settings.compactMode) else { return }
+        showWindow()
+    }
+
+    // Only this existing window changes presentation. Keep its hosting
+    // controller, transfer store, selection and all live curl processes.
+    @discardableResult
+    private func setCompactMode(_ compact: Bool) -> Bool {
+        guard compact != settings.compactMode else { return true }
+        guard window.attachedSheet == nil, NSApp.modalWindow == nil,
+              !window.styleMask.contains(.fullScreen) else {
+            NSSound.beep()
+            return false
         }
-        compactWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+
+        if compact {
+            fullFrame = window.frame
+            window.saveFrame(usingName: fullFrameAutosaveName)
+            // Never let a compact frame overwrite the full-size autosave.
+            window.setFrameAutosaveName("")
+            let count = TransferList.visible(store, settings: settings).count
+            let size = compactSize ?? NSSize(width: 410, height: CGFloat(min(300, max(100, 40 + 27 * min(count, 10)))))
+            window.contentMinSize = NSSize(width: 330, height: 100)
+            settings.compactMode = true
+            let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+            // Collapse around the current top-left corner.
+            var target = NSRect(x: window.frame.minX, y: window.frame.maxY - frameSize.height,
+                                width: frameSize.width, height: frameSize.height)
+            if let screen = window.screen {
+                let bounds = screen.visibleFrame
+                target.origin.x = max(bounds.minX, min(target.minX, bounds.maxX - target.width))
+                target.origin.y = max(bounds.minY, min(target.minY, bounds.maxY - target.height))
+            }
+            window.setFrame(target, display: true)
+        } else {
+            compactSize = window.contentRect(forFrameRect: window.frame).size
+            settings.compactMode = false
+            window.contentMinSize = NSSize(width: 700, height: 260)
+            if let previous = fullFrame {
+                window.setFrame(previous, display: true)
+            }
+            fullFrame = nil
+            window.setFrameAutosaveName(fullFrameAutosaveName)
+            window.saveFrame(usingName: fullFrameAutosaveName)
+        }
+        compactMenuItem?.state = compact ? .on : .off
+        return true
+    }
+
+    // Commands that need the full editor restore this same window first.
+    @discardableResult
+    private func showFullWindow() -> Bool {
+        guard setCompactMode(false) else { return false }
+        showWindow()
+        return true
     }
 
     @objc private func focusSearch() {
-        showWindow()
+        guard showFullWindow() else { return }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .focusTransferSearch, object: nil)
         }
@@ -149,7 +198,7 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
     @objc private func newTransfer() {
-        showWindow()
+        guard showFullWindow() else { return }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .newTransfer, object: nil)
         }

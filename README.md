@@ -13,8 +13,8 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.7.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.7.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.8.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.8.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
@@ -65,9 +65,9 @@ A command can use quoted arguments and backslash-newline continuation. Relative 
 
 Every transfer has a compact two-line row with a full-height tinted background showing progress, the file name, state, percentage, downloaded bytes, estimated total, speed, ETA and destination. Pause, Resume, Move & Resume, recovery and other actions are available in the three-dot menu. Paste only opens a draft; click Start to launch the transfer. Expand the details chevron for the 12 native cURL statistics and optional terminal output. Verbose output is opt-in. On resumed downloads, cURL reports the remaining request; overall file progress is estimated from the rounded transfer total plus the original byte offset and marked with ~. Unknown totals remain unknown. Logs remain in RAM.
 
-### Search, sorting and compact window
+### Search, sorting and compact mode
 
-Use the search field (Command-F) to match filenames, paths, source/group metadata or status; the status picker filters All, Active, Paused, Finished or Failed. Sort by date added, progress, speed or natural filename order, and reverse the direction with the adjacent button. Unknown percentages and unmeasured or inactive speeds remain last in both directions. The main and compact windows share the same list settings. Choose **Compact** or Command-Shift-M to open a separate small resizable window of stacked 25-point progress strips with the same per-transfer menu. The appearance menu supports System, Light and Dark; sort, direction and appearance are saved for future launches. Search and status filters are kept only for the current session.
+Use the search field (Command-F) to match filenames, paths, source/group metadata or status; the status picker filters All, Active, Paused, Finished or Failed. Sort by date added, progress, speed or natural filename order, and reverse the direction with the adjacent button. Unknown percentages and unmeasured or inactive speeds remain last in both directions. Choose **Compact** or Command-Shift-M to shrink the existing window into a resizable stack of 25-point progress strips with the same per-transfer menu. The expand icon or Command-Shift-M restores its previous full-size frame. Both layouts retain the same transfers and list settings. The appearance menu supports System, Light and Dark; sort, direction and appearance are saved for future launches. Search and status filters are kept only for the current session.
 
 ## Scope
 

@@ -23,7 +23,7 @@ private func formattedSize(_ bytes: Int64) -> String {
 struct Dashboard: View {
     @ObservedObject var store: TransferStore
     @ObservedObject var settings: TransferListSettings
-    let openCompact: () -> Void
+    let toggleCompact: () -> Void
     @State private var adding = false
     @State private var draftCommand = ""
     @State private var confirmingClear = false
@@ -58,10 +58,10 @@ struct Dashboard: View {
             } label: { Image(systemName: settings.appearance.icon) }
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("Appearance").accessibilityLabel("Appearance")
-            Button(action: openCompact) {
+            Button(action: toggleCompact) {
                 Label("Compact", systemImage: "rectangle.stack")
-            }.buttonStyle(.bordered).help("Open compact window (⌘⇧M)")
-                .accessibilityLabel("Open compact window")
+            }.buttonStyle(.bordered).help("Switch to compact mode (⌘⇧M)")
+                .accessibilityLabel("Switch to compact mode")
             Button { openNewTransfer() } label: {
                 Label("New transfer", systemImage: "plus")
             }.buttonStyle(.borderedProminent).keyboardShortcut("n", modifiers: .command)
@@ -121,9 +121,8 @@ struct Dashboard: View {
         }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
     }
 
-    var body: some View {
-        let rows = visible
-        return VStack(spacing: 0) {
+    private func fullDashboard(rows: [Transfer]) -> some View {
+        VStack(spacing: 0) {
             toolbar
             searchAndSort
             Divider()
@@ -162,10 +161,25 @@ struct Dashboard: View {
             }
             Divider()
             footer(visibleCount: rows.count)
-        }.frame(minWidth: 700, minHeight: 260)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if settings.compactMode {
+                CompactDashboard(store: store, settings: settings, openFull: toggleCompact)
+            } else {
+                fullDashboard(rows: visible)
+            }
+        }
+        .frame(minWidth: settings.compactMode ? 330 : 700,
+               minHeight: settings.compactMode ? 100 : 260)
         .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $adding, onDismiss: { draftCommand = "" }) {
             AddTransfer(store: store, presented: $adding, initialCommand: draftCommand)
+        }
+        .onChange(of: settings.compactMode) { _, compact in
+            if compact { searchFocused = false }
         }
         .onReceive(NotificationCenter.default.publisher(for: .newTransfer)) { notification in
             openNewTransfer(command: notification.object as? String ?? "")
@@ -180,8 +194,8 @@ struct Dashboard: View {
     }
 }
 
-// A second real window, not a screenshot or collapsed list. It observes
-// precisely the same store, search, filters, and sort order as the dashboard.
+// Alternate layout of the same window. It observes the same live store,
+// search, filtering, and sorting as the full dashboard.
 struct CompactDashboard: View {
     @ObservedObject var store: TransferStore
     @ObservedObject var settings: TransferListSettings
@@ -207,7 +221,7 @@ struct CompactDashboard: View {
         } label: { Image(systemName: "slider.horizontal.3") }
             .menuStyle(.borderlessButton).fixedSize()
             .help("Filters, sorting and appearance")
-            .accessibilityLabel("Compact window settings")
+            .accessibilityLabel("Compact view settings")
     }
 
     var body: some View {
@@ -223,8 +237,8 @@ struct CompactDashboard: View {
                 Spacer()
                 compactControls
                 Button(action: openFull) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                    .buttonStyle(.borderless).help("Open full transfers window")
-                    .accessibilityLabel("Open full transfers window")
+                    .buttonStyle(.borderless).help("Restore full view (⌘⇧M)")
+                    .accessibilityLabel("Restore full view (⌘⇧M)")
             }.padding(.horizontal, 9).padding(.vertical, 5).controlSize(.small)
             Divider()
             if let note = store.storageError ?? store.migrationError {
