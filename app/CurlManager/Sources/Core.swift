@@ -79,6 +79,22 @@ struct DownloadSpec: Codable {
 }
 
 enum CurlCommand {
+    private static let executables: Set<String> = ["curl", "/usr/bin/curl", "/opt/homebrew/bin/curl", "/usr/local/bin/curl"]
+
+    // Classify only the executable, not the whole command: an incomplete or
+    // unsupported curl command can still be edited in the creation dialog.
+    // This does not execute, normalize, or log clipboard contents.
+    static func clipboardCommand(_ text: String) -> String? {
+        guard text.utf8.count <= 1_048_576 else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let tokens = try? CommandLexer.tokens(trimmed),
+           let first = tokens.first, executables.contains(first) { return text }
+        let first = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+        let unquoted = first.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+        return executables.contains(unquoted) ? text : nil
+    }
+
     private static let flagOptions: Set<String> = [
         "location", "fail", "show-error", "remote-name", "silent", "progress-bar",
         "compressed", "ipv4", "ipv6", "http1.0", "http1.1", "http2",
@@ -118,7 +134,7 @@ enum CurlCommand {
 
     static func parse(_ command: String, directory: URL, destinationFolder: URL? = nil, verbose: Bool = true) throws -> DownloadSpec {
         let tokens = try CommandLexer.tokens(command)
-        guard let first = tokens.first, ["curl", "/usr/bin/curl", "/opt/homebrew/bin/curl", "/usr/local/bin/curl"].contains(first) else {
+        guard let first = tokens.first, executables.contains(first) else {
             throw CommandError("Paste a command beginning with curl.")
         }
         var i = 1, urls: [String] = [], args: [String] = []

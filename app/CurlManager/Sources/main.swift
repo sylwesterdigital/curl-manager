@@ -65,12 +65,32 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         file.submenu = fileMenu; menu.addItem(file)
         let edit = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
-        for (title, selector, key) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+        for (title, selector, key) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Select All", "selectAll:", "a")] {
             editMenu.addItem(withTitle: title, action: NSSelectorFromString(selector), keyEquivalent: key)
         }
+        let paste = NSMenuItem(title: "Paste", action: #selector(pasteTransferOrText(_:)), keyEquivalent: "v")
+        paste.target = self
+        editMenu.insertItem(paste, at: 3)
         edit.submenu = editMenu; menu.addItem(edit)
         NSApp.mainMenu = menu
     }
+    // Intercept the app's ordinary Edit > Paste shortcut only on the
+    // dashboard. Text editors, transfer sheets, panels and other windows keep
+    // their native paste behavior. No clipboard polling or global event tap.
+    @objc private func pasteTransferOrText(_ sender: Any?) {
+        let textEditor = (window?.firstResponder as? NSTextView)?.isEditable == true
+        guard NSApp.keyWindow === window, window.attachedSheet == nil, NSApp.modalWindow == nil, !textEditor else {
+            NSApp.sendAction(NSSelectorFromString("paste:"), to: nil, from: sender)
+            return
+        }
+        guard let text = NSPasteboard.general.string(forType: .string),
+              let command = CurlCommand.clipboardCommand(text) else {
+            NSSound.beep()
+            return
+        }
+        NotificationCenter.default.post(name: .newTransfer, object: command)
+    }
+
     @objc private func showWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

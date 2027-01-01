@@ -1,8 +1,8 @@
-# curl-manager 0.1.5
+# curl-manager 0.1.6
 
-- Moving a file between directories on the same mounted filesystem uses an exclusive atomic rename, avoiding a full temporary duplicate, copy and checksum pass.
-- Journal the source identity before rename and recover a committed rename if interrupted before updating transfer history.
-- If the filesystem does not support the exclusive rename, or the target is on a different filesystem, fall back to a fully verified copy with fresh filesystem metadata.
-- Report exact verification failures: source size/identity/mtime change, incomplete reads, destination size mismatch, SHA-256 mismatch, insufficient space or filesystem refusal.
-- Preserve the existing destination on collision; original or renamed data is retained on failure.
-- Added native tests for interrupted atomic rename, destination collision, and verified copy. Previous durable state and automatic legacy recovery remain unchanged.
+- Copy a curl command and press Command-V directly in the transfers window. The existing creation dialog opens prefilled with the original command and current default working folder. Nothing launches without Start. Normal paste remains available in text editors, sheets and other windows.
+- Compact two-line transfer rows use a full-height tinted progress fill behind the file details. Status and percentage remain prominent; unknown-length active transfers show an indeterminate spinner rather than a fake percentage.
+- Pause, Resume, Move & Resume, Retry Move and source recovery are in the three-dot menu. The details chevron still expands native statistics and optional terminal output.
+- Show actionable warnings in the compact row; preserve all existing diagnostics in details.
+- Transfer filenames are percent-decoded for display only. Actual filenames and paths are unchanged.
+- Native clipboard-classifier tests and offline UI wiring checks; durable command storage, verified relocation, and Sparkle update behavior are unchanged.

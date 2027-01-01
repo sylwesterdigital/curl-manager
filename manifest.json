@@ -1,31 +1,32 @@
 {
-  "build": 6,
+  "build": 7,
   "bundle_id": "com.sylwesterdigital.curl-manager",
   "executables": [
     "app/scripts/build-release.sh",
     "watch-updates.sh"
   ],
   "files": {
-    "README.md": "2b672687d28bae7f21a0e9cc5c34065dedfcaa35e049d48b819aba6eb72027a7",
+    "README.md": "582c23d8de5dd15ff04ccf2ce1876dd3a867e02c871df318bf1c17e6f4936bae",
     "app/CurlManager.xcodeproj/project.pbxproj": "7c4c30db0dc7ec53637c42da563f77665bb1243c0f1bf3b1b14681b6f83b9886",
     "app/CurlManager.xcodeproj/xcshareddata/xcschemes/CurlManager.xcscheme": "902dadc1321e049ef8aa03a7f086734ff24ae97af04cfc06721bfe9c85eb8296",
     "app/CurlManager/CurlManager.entitlements": "97704a8960b4facceef54397a08fb5d0a456247c3627359215aa2a27df22656c",
     "app/CurlManager/Info.plist": "de6fc5ef605a3a51dc10abe64cc47de253e3024c1ba2fb9b3490a99f316262f9",
     "app/CurlManager/Resources/CurlManager.icns": "af6de65edc6ec01802bfda635f9ea1b8ecefd1adacc64665df0b034eb611b73c",
-    "app/CurlManager/Sources/Core.swift": "d7ba8f12ae03548b7f2a42981e94815d11c9338b11c4ac7b513b7685c355cf81",
-    "app/CurlManager/Sources/Dashboard.swift": "bc5fc1993fb8a2e10d000e7eea41ac7ca1644000bb47076be5fc2b21fc2a69ad",
+    "app/CurlManager/Sources/Core.swift": "64a5d241cc883dd787782863b92e52e82ba832d91d4cecdf9a7b95040e0b9bf0",
+    "app/CurlManager/Sources/Dashboard.swift": "52c2c21cc4a6436e1dcaab2bf2feb922510dd3c426d94ba114741b5b79a8ee8a",
     "app/CurlManager/Sources/Migration.swift": "d783460000d421e6787e5391d45c827d3c0ed9874c8424a767789dd194222697",
-    "app/CurlManager/Sources/NativeSmokeTest.swift": "5ad7f6cf8e6fb08c551fa9ed152add4303a30f590042985f0a94f80f15db0fb9",
+    "app/CurlManager/Sources/NativeSmokeTest.swift": "88cc747cef3798db6ce7aabdbd585e3ada7ce544d88427cfaa8475a7651534a8",
     "app/CurlManager/Sources/Store.swift": "6431538b9cf2ab98e3e213fccf3553deec411c585fdcdfc00a63163a4f0ba31d",
-    "app/CurlManager/Sources/main.swift": "7aa523eefaecc519d80e62608f16cb758b7fac8bc141a779fe306122752f35e0",
+    "app/CurlManager/Sources/main.swift": "72cb588774ef7edcf8018ee01968307f790a10d53a794db20e1cfd5a86151998",
     "app/README.md": "df38a6dd6a8da65ea7271cba47ab6377cc331a16a9383cfa6bc990ef4fba762f",
-    "app/RELEASE_NOTES.md": "a821006964e312a2c68becd403931d47dc2a20e91a26516c69e5bff2e2051549",
-    "app/Version.xcconfig": "e96efde2adf566ba1a2b7a0ab4133873fb5f687d2059764d177fd21745b871e3",
+    "app/RELEASE_NOTES.md": "f1b2d00b62fe7321367751c450b1ecbc6190ef08308eb9e6d7cd1ad39c4808f4",
+    "app/Version.xcconfig": "afcbf47893f68070cfb7b98dd1669a08b68def8e666cde71f9774d4c6b1bf819",
     "app/scripts/build-release.sh": "6ed7d84184b72ed0760582e5aa1675c77cb5094fa24967ef4a4eb47d562b668a",
     "app/scripts/migrate-active.py": "9624e43652caa028e316b55147bb704d0ad3ab18e6c2b5207ba8d89eb2aac3bb",
     "app/scripts/native-integration.py": "607312ebc4a7a0a8076e621341c2b5ee35bb6b600fcb674a749af01db61da4b7",
     "app/scripts/package-update.py": "ab9c0cd43b2c94935aa2cb87a0a09cea35e87d9691328e2eff2500a87435209e",
     "app/scripts/sparkle-release.py": "8ac118a37671e0a25d07336c566cb83752ee8c3f5d23759efd5e55b4b54d30e9",
+    "app/tests/test_dashboard.py": "1b7bacebd71e74c5316a176473426cabd5e9a2733466108c556187d7ab1bdcae",
     "app/tests/test_durable_state.py": "3249ee79710a840c4a7cd0ea9f66f7c9f0757b173f36600e5cf002db483b929f",
     "app/tests/test_failed_cleanup.py": "ab4e90c647a4e49cf091ecbc3dc1e9a7eb1999dfe181bc789395fe0372b3ebdd",
     "app/tests/test_migration.py": "f67dd5f6f41e2eb6de2148eb6f01b95b76478e165276aa3ef4e5a361c68fc988",
@@ -38,5 +39,5 @@
   "format": 1,
   "product": "CurlManager",
   "repository": "sylwesterdigital/curl-manager",
-  "version": "0.1.5"
+  "version": "0.1.6"
 }

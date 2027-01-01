@@ -38,6 +38,18 @@ func runSelfTest() throws {
                 "curl -C 100 https://example.org/x", "curl 'https://example.org/x"] {
         try rejects(bad, folder: folder)
     }
+    let pasted = "  curl -L " + "\\" + "\n" + " -o 'archive with spaces.zip' 'https://example.org/a.zip?key=x&y=z'\n"
+    try check(CurlCommand.clipboardCommand(pasted) == pasted, "Clipboard command was modified")
+    let quotedExecutable = "'/usr/bin/curl' -O https://example.org/file.zip"
+    try check(CurlCommand.clipboardCommand(quotedExecutable) == quotedExecutable, "Quoted curl executable not recognized")
+    let incomplete = "curl -H 'Authorization: Bearer"
+    try check(CurlCommand.clipboardCommand(incomplete) == incomplete, "Incomplete curl command should open editable draft")
+    try check(CurlCommand.clipboardCommand("curl --unsupported https://example.org/file.zip") != nil, "Unsupported options should open editable draft")
+    try check(CurlCommand.clipboardCommand("https://example.org/a.zip") == nil, "Bare URL should not be treated as a curl command")
+    try check(CurlCommand.clipboardCommand("echo curl -O https://example.org/file.zip") == nil, "Unrelated clipboard text accepted")
+    try check(CurlCommand.clipboardCommand("curling") == nil, "Executable prefix mistaken for curl")
+    try check(CurlCommand.clipboardCommand("  \n") == nil, "Empty clipboard accepted")
+    try rejects("curl --unsupported https://example.org/file.zip", folder: folder)
     try check(LegacyRecovery.candidate("example.org/a file.zip")?.absoluteString == "https://example.org/a%20file.zip", "Legacy URL reconstruction")
     try check(LegacyRecovery.candidate("user@example.org/a") == nil, "Unsafe legacy host accepted")
     let progress = " 41 100M 41 41.0M 0 0 12.3M 0 0:00:08 0:00:03 0:00:05 12.3M"
