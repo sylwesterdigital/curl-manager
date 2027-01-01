@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse, datetime, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
-WATCHER_VERSION="1.2.1"
+WATCHER_VERSION="1.2.2"
 SPARKLE_MARKER="app/scripts/sparkle-release.py"
 ROOT=Path(sys.argv[1]).resolve()
 STATE=ROOT/".curl-manager-release"
@@ -25,7 +25,7 @@ REQUIRED={"watch-updates.sh","README.md","app/Version.xcconfig","app/CurlManager
           "app/CurlManager.xcodeproj/xcshareddata/xcschemes/CurlManager.xcscheme",
           "app/CurlManager/Sources/main.swift","app/CurlManager/Sources/Core.swift",
           "app/CurlManager/Sources/Store.swift","app/CurlManager/Sources/Dashboard.swift",
-          "app/CurlManager/Sources/NativeSmokeTest.swift","app/CurlManager/Info.plist",
+          "app/CurlManager/Sources/NativeSmokeTest.swift","app/CurlManager/Sources/Migration.swift","app/scripts/migrate-active.py","app/CurlManager/Info.plist",
           "app/CurlManager/CurlManager.entitlements","app/scripts/build-release.sh",
           "app/scripts/sparkle-release.py","app/RELEASE_NOTES.md"}
 IGNORES=["/updates/","/.curl-manager-release/","/dist/","**/xcuserdata/","*.xcuserstate",".DS_Store","/app/.build/","/app/build/"]

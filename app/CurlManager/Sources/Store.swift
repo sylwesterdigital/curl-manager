@@ -12,7 +12,7 @@ struct Transfer: Codable, Identifiable {
     let id: UUID
     let group: String
     let source: String
-    let path: String
+    var path: String
     let created: Date
     var status: TransferStatus
     var meter = CurlMeter()
@@ -38,19 +38,25 @@ final class TransferStore: ObservableObject {
     @Published private(set) var jobs: [Transfer] = []
     @Published private(set) var logs: [UUID: [String]] = [:]
     @Published private(set) var storageError: String? = nil
+    @Published private(set) var migrationError: String? = nil
     @Published private(set) var live: [UUID: LiveTransfer] = [:]
     private var monitor: Timer?
+    @Published private(set) var moving: [UUID: String] = [:]
+    private var moveTargets: [UUID: URL] = [:]
+    var isMigrating: Bool { !moving.isEmpty }
     @Published var directory: URL {
-        didSet { UserDefaults.standard.set(directory.path, forKey: "downloadDirectory") }
+        didSet { if persistPreferences { UserDefaults.standard.set(directory.path, forKey: "downloadDirectory") } }
     }
     private var specs: [UUID: DownloadSpec] = [:]
     private var processes: [UUID: Process] = [:]
     private var lastSave = Date.distantPast
     private let history: URL
+    private let persistPreferences: Bool
     private let fm = FileManager.default
-    var activeCount: Int { jobs.filter { $0.status.active }.count }
+    var activeCount: Int { jobs.filter { $0.status.active || moving[$0.id] != nil }.count }
 
     init(historyOverride: URL? = nil, directoryOverride: URL? = nil) {
+        persistPreferences = historyOverride == nil
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         history = historyOverride ?? base.appendingPathComponent("curl-manager", isDirectory: true).appendingPathComponent("history.json")
         let defaultFolder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
@@ -80,25 +86,34 @@ final class TransferStore: ObservableObject {
                 throw CommandError("The selected destination folder does not exist.")
             }
         }
+        try startSpec(spec, id: UUID())
+    }
+
+    private func startSpec(_ spec: DownloadSpec, id: UUID, completed: Bool = false) throws {
         let dest = spec.destination
         let isActive = jobs.contains { $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() }
-        guard !isActive else { throw CommandError("Another transfer is already writing to this file.") }
+        guard !isActive, !moveTargets.values.contains(where: { $0.resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() }) else { throw CommandError("Another transfer is already using this file.") }
         if let attributes = try? fm.attributesOfItem(atPath: dest.path) {
             guard attributes[.type] as? FileAttributeType == .typeRegular else { throw CommandError("The destination exists but is not a regular file.") }
             guard spec.initialResume else {
                 throw CommandError("Destination already exists. Choose a different -o path, or use -C - if it is the matching partial file.")
             }
         }
-        let transfer = Transfer(id: UUID(), group: spec.group, source: spec.sourceLabel,
-                                path: dest.path, created: Date(), status: .starting)
+        var transfer = Transfer(id: id, group: spec.group, source: spec.sourceLabel,
+                                path: dest.path, created: Date(), status: completed ? .completed : .starting)
         specs[transfer.id] = spec
+        if completed {
+            transfer.diskBytes = diskSize(dest.path); transfer.meter.percent = 100
+        }
+        jobs.removeAll { $0.id == id }
         jobs.insert(transfer, at: 0)
-        launch(transfer.id, resume: spec.initialResume)
+        if completed { persist() } else { launch(transfer.id, resume: spec.initialResume) }
     }
 
-    func canRetry(_ id: UUID) -> Bool { specs[id] != nil }
+    func canRetry(_ id: UUID) -> Bool { specs[id] != nil && moving[id] == nil }
+    func canMove(_ id: UUID) -> Bool { specs[id] != nil && moving[id] == nil }
     func retry(_ id: UUID, resume: Bool) {
-        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, specs[id] != nil else { return }
+        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, specs[id] != nil, moving[id] == nil else { return }
         if jobs.contains(where: { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == URL(fileURLWithPath: job.path).resolvingSymlinksInPath() }) {
             update(id) { $0.message = "Another transfer is writing this file." }; return
         }
@@ -196,6 +211,7 @@ final class TransferStore: ObservableObject {
                     }
                 }
                 self.persist()
+                if self.moveTargets[id] != nil { self.beginMove(id) }
             }
         }
     }
@@ -257,13 +273,136 @@ final class TransferStore: ObservableObject {
     }
     func stopAll() { for id in Array(processes.keys) { stop(id) } }
 
+    // An active writer must exit before copying. Keep the same row and
+    // command; change only its destination and resume at the verified length.
+    func move(_ id: UUID, to folder: URL) {
+        guard canMove(id), let job = jobs.first(where: { $0.id == id }), let spec = specs[id] else { return }
+        let target = folder.appendingPathComponent(spec.destination.lastPathComponent).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue,
+              target.resolvingSymlinksInPath() != spec.destination.resolvingSymlinksInPath(),
+              !fm.fileExists(atPath: target.path),
+              (try? fm.destinationOfSymbolicLink(atPath: target.path)) == nil,
+              !jobs.contains(where: { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == target.resolvingSymlinksInPath() }),
+              !moveTargets.values.contains(target) else {
+            update(id) { $0.message = "Choose a different folder with no existing file of that name." }; return
+        }
+        if let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+           Int64(available) < diskSize(job.path) {
+            update(id) { $0.message = "Not enough space in the destination folder." }; return
+        }
+        moveTargets[id] = target; moving[id] = "Pausing for migration…"
+        if job.status.active { stop(id) } else { beginMove(id) }
+    }
+    private func beginMove(_ id: UUID) {
+        guard let target = moveTargets[id], let spec = specs[id], let job = jobs.first(where: { $0.id == id }),
+              processes[id] == nil else { return }
+        let wasComplete = job.status == .completed
+        let original = spec.destination
+        moving[id] = "Copying and verifying partial file…"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            do {
+                let initial = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                var last = Date.distantPast
+                let size = try VerifiedMove.copy(original, to: target) { copied in
+                    if Date().timeIntervalSince(last) > 0.5 {
+                        last = Date()
+                        DispatchQueue.main.async { [weak self] in
+                            self?.moving[id] = "Copying " + ByteCountFormatter.string(fromByteCount: copied, countStyle: .file)
+                        }
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.specs[id] = spec.relocated(to: target)
+                    self.update(id) { $0.path = target.path; $0.diskBytes = size; $0.message = "Verified destination." }
+                    self.persist()
+                    // Free SSD space only after the verified destination is
+                    // published and the updated history is safely stored.
+                    var retained = false
+                    if self.fm.fileExists(atPath: original.path) {
+                        let current = try? original.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                        if self.storageError == nil, (try? VerifiedMove.size(target)) == size,
+                           initial?.contentModificationDate == current?.contentModificationDate,
+                           initial?.fileSize == current?.fileSize {
+                            do { try self.fm.removeItem(at: original) } catch { retained = true }
+                        } else { retained = true }
+                    }
+                    self.moveTargets[id] = nil; self.moving[id] = nil
+                    if !wasComplete { self.launch(id, resume: true) }
+                    if retained { self.update(id) { $0.message = "Moved; original retained because it could not be safely removed." } }
+                    self.persist()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.moveTargets[id] = nil; self.moving[id] = nil
+                    self.update(id) { $0.message = "Migration failed; original retained. " + error.localizedDescription }
+                    self.persist()
+                }
+            }
+        }
+    }
+
+    // The one-time bridge keeps exact arguments in a mode-0600 handoff file.
+    // Only consume fully verified entries, after the user's explicit consent.
+    func importHandoff() {
+        let file = history.deletingLastPathComponent().appendingPathComponent("migration-handoff.json")
+        guard fm.fileExists(atPath: file.path) else { return }
+        do {
+            let attr = try fm.attributesOfItem(atPath: file.path)
+            guard attr[.type] as? FileAttributeType == .typeRegular,
+                  let mode = attr[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0 else {
+                throw CommandError("Migration handoff is not a private regular file.")
+            }
+            let handoff = try JSONDecoder().decode(MigrationHandoff.self, from: Data(contentsOf: file))
+            guard handoff.format == 1, handoff.ready else { throw CommandError("Migration is not ready. Re-run the migration helper.") }
+            var errors: [String] = []
+            for entry in handoff.entries {
+                do {
+                    guard entry.stage == "ready", entry.size >= 0 else { throw CommandError("Partial migration is not verified.") }
+                    let spec = try CurlCommand.fromMigration(args: entry.args, source: entry.source,
+                                                             destination: entry.destination, directory: entry.directory)
+                    if let existing = jobs.first(where: { $0.id == entry.id }),
+                       existing.path == entry.destination, (existing.status.active || existing.status == .completed) { continue }
+                    let folder = spec.destination.deletingLastPathComponent()
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
+                        throw CommandError("Portable destination is not mounted.")
+                    }
+                    let folderAttributes = try fm.attributesOfItem(atPath: folder.path)
+                    guard let device = folderAttributes[.systemNumber] as? NSNumber,
+                          device.int64Value == handoff.device else { throw CommandError("The destination volume has changed or is not mounted.") }
+                    if fm.fileExists(atPath: spec.destination.path) {
+                        let size = try VerifiedMove.size(spec.destination)
+                        if jobs.contains(where: { $0.id == entry.id && $0.path == entry.destination }) {
+                            guard size >= entry.size else { throw CommandError("Migrated file became shorter.") }
+                        } else { guard size == entry.size else { throw CommandError("Migrated file size changed.") } }
+                    } else { guard entry.size == 0, !entry.completed else { throw CommandError("Verified migrated file is missing.") } }
+                    try startSpec(spec, id: entry.id, completed: entry.completed)
+                    if jobs.first(where: { $0.id == entry.id })?.status == .failed {
+                        throw CommandError("Could not start migrated process; handoff retained.")
+                    }
+                    directory = folder
+                    jobs.removeAll { $0.id != entry.id && $0.path == entry.source && !$0.status.active }
+                    persist()
+                } catch { errors.append(URL(fileURLWithPath: entry.destination).lastPathComponent + ": " + error.localizedDescription) }
+            }
+            if errors.isEmpty {
+                try fm.removeItem(at: file)
+                migrationError = nil
+            } else { migrationError = "Migration pending: " + errors.joined(separator: "; ") }
+        } catch { migrationError = "Migration pending: " + error.localizedDescription }
+    }
+
     func remove(_ id: UUID) {
-        guard let job = jobs.first(where: { $0.id == id }), !job.status.active else { return }
+        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, moving[id] == nil else { return }
         jobs.removeAll { $0.id == id }; specs[id] = nil; logs[id] = nil; persist()
     }
     func clearFinished() {
-        for job in jobs.filter({ !$0.status.active }) { specs[job.id] = nil; logs[job.id] = nil }
-        jobs.removeAll { !$0.status.active }; persist()
+        let removable = Set(jobs.filter { !$0.status.active && moving[$0.id] == nil }.map(\.id))
+        for id in removable { specs[id] = nil; logs[id] = nil }
+        jobs.removeAll { removable.contains($0.id) }; persist()
     }
     func persist() {
         do {

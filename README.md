@@ -13,8 +13,8 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.1.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.1.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.2.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.2.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
@@ -84,3 +84,18 @@ app/scripts/build-release.sh --development --output "$HOME/Desktop/curl-manager-
 The development build is locally ad-hoc signed and not notarized; Sparkle is disabled in that build. The full release path includes Sparkle. The source package is not a prebuilt application.
 
 For future release generation, bump `app/Version.xcconfig` marketing version and build number, update `app/RELEASE_NOTES.md`, then run `python3 app/scripts/package-update.py --output /path/to/releases`.
+
+
+## Move & Resume (0.1.2)
+
+Choose **Move & Resume** in a transfer row, select a destination folder (including external volumes), and confirm. The app pauses the cURL writer, copies and verifies partial bytes, retains the original on copy failure, switches the output path and resumes using HTTP Range. After verified copy and persisted new location the old copy is removed when safe. A remote server must support the same unchanged resource and ranges.
+
+### One-time migration from versions 0.1.0 and 0.1.1
+
+Build/publish 0.1.2 with the watcher while existing transfers continue. Once the release is published, run this command in the repository:
+
+```bash
+python3 app/scripts/migrate-active.py
+```
+
+Pick the portable folder and confirm. The helper reads the exact argv of this user's curl-manager child processes (not arbitrary terminal cURL processes), journals their commands in a private temporary file, pauses them, verifies the copied bytes, and queues resumption. It never overwrites an existing destination. Once it reports Migration ready, use **Check for Updates** in the old app. When 0.1.2 launches, it imports and resumes the transfers automatically and clears the handoff file after successful import. The selected folder becomes the default for future transfers. If the helper is interrupted, rerun the same command to continue; original data is preserved until a verified copy is published and journaled. If the portable volume is disconnected, reconnect it and retry the migration in the app. This bridge is not required for later Move & Resume actions. Temporary argv may contain credentials; the handoff is mode 0600 in Application Support, never included in source or logs. If macOS refuses process inspection, the helper stops without touching a transfer.

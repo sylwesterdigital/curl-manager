@@ -77,6 +77,13 @@ struct Dashboard: View {
             if let error = store.storageError {
                 Text(error).font(.caption).foregroundStyle(.orange).padding(8)
             }
+            if let error = store.migrationError {
+                HStack {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button("Retry migration") { store.importHandoff() }
+                }.padding(8)
+            }
             if visible.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "arrow.down.circle").font(.system(size: 42, weight: .light)).foregroundStyle(.secondary)
@@ -142,6 +149,8 @@ struct TransferRow: View {
     @ObservedObject var store: TransferStore
     @State private var showLog = true
     @State private var confirmingRestart = false
+    @State private var moveFolder: URL? = nil
+    @State private var confirmingMove = false
 
     private var current: LiveTransfer? { store.live[job.id] }
     private var elapsed: String {
@@ -176,14 +185,21 @@ struct TransferRow: View {
                 Circle().fill(tint).frame(width: 7, height: 7)
                 Text(job.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     .help(job.path)
-                Text(job.status.label).font(.caption).foregroundStyle(tint)
+                Text(store.moving[job.id] ?? job.status.label).font(.caption).foregroundStyle(tint)
                 Spacer()
                 Button { showLog.toggle() } label: {
                     Label(showLog ? "Hide output" : "Live output", systemImage: "terminal")
                 }.buttonStyle(.borderless)
+                if store.canMove(job.id) {
+                    Button {
+                        if let chosen = chooseFolder(URL(fileURLWithPath: job.path).deletingLastPathComponent()) {
+                            moveFolder = chosen; confirmingMove = true
+                        }
+                    } label: { Label("Move & Resume", systemImage: "folder.badge.plus") }
+                }
                 if job.status.active {
                     Button { store.stop(job.id) } label: { Image(systemName: "stop.fill") }
-                        .help("Stop and retain partial file").disabled(job.status == .stopping)
+                        .help("Stop and retain partial file").disabled(job.status == .stopping || store.moving[job.id] != nil)
                 } else if job.status != .completed && store.canRetry(job.id) {
                     Button { store.retry(job.id, resume: true) } label: { Label("Resume", systemImage: "play.fill") }.help("Resume using curl -C -")
                 }
@@ -198,7 +214,7 @@ struct TransferRow: View {
                         .disabled(job.status != .completed || !FileManager.default.fileExists(atPath: job.path))
                     Button("Restart from zero…") { confirmingRestart = true }.disabled(job.status.active || !store.canRetry(job.id))
                     Divider()
-                    Button("Remove from history", role: .destructive) { store.remove(job.id) }.disabled(job.status.active)
+                    Button("Remove from history", role: .destructive) { store.remove(job.id) }.disabled(job.status.active || store.moving[job.id] != nil)
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
             }
             HStack(spacing: 8) {
@@ -257,6 +273,10 @@ struct TransferRow: View {
         .background(Color(nsColor: .controlBackgroundColor))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45)))
         .clipShape(RoundedRectangle(cornerRadius: 9))
+        .confirmationDialog("Move and resume this transfer?", isPresented: $confirmingMove, titleVisibility: .visible) {
+            Button("Move & Resume") { if let folder = moveFolder { store.move(job.id, to: folder) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Pause, copy and verify the downloaded bytes, then free the original disk space and resume at the new destination.") }
         .alert("Restart from zero?", isPresented: $confirmingRestart) {
             Button("Restart and overwrite", role: .destructive) { store.retry(job.id, resume: false) }
             Button("Cancel", role: .cancel) {}

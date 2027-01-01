@@ -60,6 +60,12 @@ struct DownloadSpec {
     let initialResume: Bool
     let verbose: Bool
 
+    func relocated(to target: URL) -> DownloadSpec {
+        DownloadSpec(url: url, arguments: arguments, destination: target, directory: directory,
+                     group: group, sourceLabel: sourceLabel, explicitDestination: true,
+                     initialResume: true, verbose: verbose)
+    }
+
     func processArguments(resume: Bool) -> [String] {
         // --disable must be first: do not import terminal ~/.curlrc options that
         // could redirect output, disable progress or execute another transfer.
@@ -93,6 +99,23 @@ enum CurlCommand {
         "U":"proxy-user", "m":"max-time", "Y":"speed-limit", "y":"speed-time",
         "X":"request", "E":"cert", "v":"verbose"
     ]
+    static func fromMigration(args: [String], source: String, destination: String, directory: String) throws -> DownloadSpec {
+        let prefix = ["--disable", "--globoff", "--location", "--fail", "--show-error", "--proto", "=http,https", "--proto-redir", "=http,https"]
+        guard args.count >= prefix.count + 4, Array(args.prefix(prefix.count)) == prefix,
+              args[args.count - 4] == "--output", args[args.count - 3] == source,
+              args[args.count - 2] == "--url", source.hasPrefix("/"), destination.hasPrefix("/"), directory.hasPrefix("/") else {
+            throw CommandError("Migration arguments do not match curl-manager's download format.")
+        }
+        let src = URL(fileURLWithPath: source)
+        let dst = URL(fileURLWithPath: destination).standardizedFileURL
+        guard src.lastPathComponent == dst.lastPathComponent else { throw CommandError("Migration filename changed.") }
+        func quote(_ token: String) -> String { "'" + token.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let command = (["curl"] + Array(args.dropFirst(prefix.count))).map(quote).joined(separator: " ")
+        let spec = try parse(command, directory: URL(fileURLWithPath: directory, isDirectory: true),
+                             destinationFolder: dst.deletingLastPathComponent(), verbose: true)
+        return spec.relocated(to: dst)
+    }
+
     static func parse(_ command: String, directory: URL, destinationFolder: URL? = nil, verbose: Bool = true) throws -> DownloadSpec {
         let tokens = try CommandLexer.tokens(command)
         guard let first = tokens.first, ["curl", "/usr/bin/curl", "/opt/homebrew/bin/curl", "/usr/local/bin/curl"].contains(first) else {

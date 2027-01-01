@@ -95,16 +95,39 @@ func runIntegrationTest(base: String) throws {
         let bytes = (attr?[.size] as? NSNumber)?.intValue ?? 0
         return bytes > 0 && bytes < 262144
     }
-    store.stop(one)
-    try wait("stop") { store.jobs.first(where: { $0.id == one })?.status == .stopped }
-    store.retry(one, resume: true)
+    let movedFolder = folder.appendingPathComponent("moved-folder", isDirectory: true)
+    try fm.createDirectory(at: movedFolder, withIntermediateDirectories: false)
+    store.move(one, to: movedFolder)
+    try wait("move and resume") {
+        store.jobs.first(where: { $0.id == one })?.path == movedFolder.appendingPathComponent("one.bin").path && !store.isMigrating
+    }
+    try check(!fm.fileExists(atPath: destination.appendingPathComponent("one.bin").path), "Original partial file was not released")
     try wait("complete transfers") { store.activeCount == 0 }
     try check(store.jobs.count == 2 && store.jobs.allSatisfy { $0.status == .completed }, "Unexpected transfer state: \(store.jobs.map { $0.status.rawValue })")
     let expected = Data((0..<262144).map { UInt8($0 % 251) })
-    let oneData = try Data(contentsOf: destination.appendingPathComponent("one.bin"))
+    let oneData = try Data(contentsOf: movedFolder.appendingPathComponent("one.bin"))
     let twoData = try Data(contentsOf: folder.appendingPathComponent("two.bin"))
     try check(oneData == expected && twoData == expected, "Downloaded bytes mismatch")
     let saved = TransferStore(historyOverride: history, directoryOverride: folder)
     try check(saved.jobs.count == 2 && saved.jobs.allSatisfy { $0.status == .completed }, "History did not survive reopening")
     try check(!saved.canRetry(one), "Command should not persist with history")
+    let importedFolder = folder.appendingPathComponent("bridge", isDirectory: true)
+    try fm.createDirectory(at: importedFolder, withIntermediateDirectories: false)
+    let importedFile = importedFolder.appendingPathComponent("bridge.bin")
+    try Data(expected.prefix(65536)).write(to: importedFile)
+    let originalPath = folder.appendingPathComponent("bridge.bin").path
+    let oldSpec = try CurlCommand.parse("curl --noproxy '*' -o '\(originalPath)' '\(base)/fixture.bin'", directory: folder)
+    let entry = MigrationEntry(id: UUID(), args: oldSpec.processArguments(resume: false), source: originalPath,
+                               destination: importedFile.path, directory: folder.path, stage: "ready", size: 65536, completed: false)
+    let device = (try fm.attributesOfItem(atPath: importedFolder.path))[.systemNumber] as? NSNumber
+    guard let number = device else { throw CommandError("Missing filesystem device") }
+    let handoff = MigrationHandoff(format: 1, ready: true, device: number.int64Value, entries: [entry])
+    let handoffPath = history.deletingLastPathComponent().appendingPathComponent("migration-handoff.json")
+    try JSONEncoder().encode(handoff).write(to: handoffPath)
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: handoffPath.path)
+    saved.importHandoff()
+    try wait("bridge resume") { saved.jobs.first(where: { $0.id == entry.id })?.status == .completed }
+    try check(!fm.fileExists(atPath: handoffPath.path), "Consumed migration did not clear temporary arguments")
+    let migrated = try Data(contentsOf: importedFile)
+    try check(migrated == expected, "Migrated file does not match original fixture")
 }

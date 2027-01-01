@@ -1,6 +1,8 @@
 #!/bin/bash
 # Build, test, sign, notarize and stage CurlManager.app/DMG. macOS only.
 set -euo pipefail
+# Distributable nested binaries must retain 0755 rather than the private watcher umask.
+umask 022
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 mode=release

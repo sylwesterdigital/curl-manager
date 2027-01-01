@@ -36,6 +36,7 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         updaterController?.startUpdater()
         #endif
         showWindow()
+        store.importHandoff()
     }
 
     private func makeMenu() {
@@ -94,6 +95,13 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         showWindow(); return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if store.isMigrating {
+            let alert = NSAlert()
+            alert.messageText = "A transfer is being moved."
+            alert.informativeText = "Wait for its verified copy and automatic resume before quitting."
+            alert.runModal()
+            return .terminateCancel
+        }
         guard store.activeCount > 0 else { store.persist(); return .terminateNow }
         if quitTimer != nil { return .terminateLater }
         let alert = NSAlert()
