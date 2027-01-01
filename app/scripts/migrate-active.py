@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-time bridge from curl-manager 0.1.0/0.1.1 to 0.1.2.
+"""One-time bridge for curl-manager upgrades; --stay preserves current paths.
 Capture only this user's curl-manager child processes. No shell execution of
 their arguments; the new native app validates and resumes them.
 """
@@ -187,26 +187,34 @@ def migrate(entries,state,folder):
     for item in entries:
         if item["stage"]=="ready":continue
         src=Path(item["source"]);dst=Path(item["destination"])
-        require(folder.is_dir() and folder.stat().st_dev==state["device"],"Selected volume is unavailable")
+        folder=dst.parent
+        device=item.get("device",state["device"])
+        require(folder.is_dir() and folder.stat().st_dev==device,"Selected volume is unavailable")
+        if src==dst:
+            require(not src.is_symlink() and (not src.exists() or regular(src)),"Partial file is not an ordinary file")
+            item.update(size=src.stat().st_size if src.exists() else 0,stage="ready")
+            write_state(HANDOFF,state)
+            log("Checkpointed "+src.name+" at its existing destination.")
+            continue
         log("Copying and verifying "+src.name)
         last=[0.0]
         def progress(n):
             if time.monotonic()-last[0]>1:
                 log(f"  {n/1048576:,.1f} MiB copied");last[0]=time.monotonic()
         size,before=copy_verified(src,dst,progress)
-        require(folder.is_dir() and folder.stat().st_dev==state["device"],"Destination volume changed; the original was retained")
+        require(folder.is_dir() and folder.stat().st_dev==device,"Destination volume changed; the original was retained")
         item.update(size=size,stage="ready");write_state(HANDOFF,state)
         if before is not None:
             try:
                 after=src.stat()
-                if (before.st_ino,before.st_size,before.st_mtime_ns)==(after.st_ino,after.st_size,after.st_mtime_ns) and regular(dst) and dst.stat().st_size==size and folder.stat().st_dev==state["device"]:
+                if (before.st_ino,before.st_size,before.st_mtime_ns)==(after.st_ino,after.st_size,after.st_mtime_ns) and regular(dst) and dst.stat().st_size==size and folder.stat().st_dev==device:
                     src.unlink();log("Verified copy; original removed.")
                 else:log("Original changed; retained for safety.")
             except OSError:log("Verified copy saved; original could not be removed.")
     state["ready"]=True;write_state(HANDOFF,state)
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--folder",type=Path);args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);options=p.add_mutually_exclusive_group();options.add_argument("--folder",type=Path);options.add_argument("--stay",action="store_true",help="Pause and preserve active downloads at their current paths");args=p.parse_args()
     require(sys.platform=="darwin","Run this helper on your Mac.")
     require(not STATE.is_symlink(),"Unsafe application-support directory")
     STATE.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(STATE,0o700)
@@ -218,25 +226,46 @@ def main():
         if HANDOFF.exists():
             state=json.loads(HANDOFF.read_text());require(state.get("format")==1,"Unrecognized migration handoff")
             if state.get("ready"):
-                log("Migration is already ready. Use curl-manager → Check for Updates to resume in 0.1.2.");return
+                if args.stay:
+                    pending=state["entries"]
+                    new=[item for item in discover() if item["source"] not in {e["destination"] for e in pending}]
+                    for item in new:
+                        src=Path(item["source"]);require(src.parent.is_dir(),"Original volume missing")
+                        require(not src.is_symlink() and (not src.exists() or regular(src)),"Source is not an ordinary file")
+                        item.update(destination=str(src),device=src.parent.stat().st_dev)
+                    if new:
+                        state["entries"]+=new;state["ready"]=False;write_state(HANDOFF,state)
+                    else:
+                        log("Checkpoint already ready; update the app.");return
+                else:
+                    log("Migration is already ready. Use curl-manager → Check for Updates.");return
             folder=Path(state["folder"]);entries=state["entries"]
         else:
-            entries=discover();require(entries,"No active cURL children belonging to curl-manager were found. No changes made.")
-            folder=(args.folder.resolve(strict=True) if args.folder else choose_folder());require(folder.is_dir(),"Select a directory")
-            names=set();needed=0
-            for item in entries:
-                src=Path(item["source"]);dst=folder/src.name
-                require(src.resolve()!=dst.resolve(),"A transfer is already in that folder")
-                require(dst.name.casefold() not in names and not dst.exists() and not dst.is_symlink(),"Destination filename conflict: "+dst.name)
-                require(not src.is_symlink() and (not src.exists() or regular(src)),"Source is not an ordinary file")
-                names.add(dst.name.casefold());item["destination"]=str(dst)
-                if src.exists():needed+=src.stat().st_size
-            require(shutil.disk_usage(folder).free>=needed,"Not enough free space for the partial files")
-            confirm(len(entries),folder)
+            entries=discover()
+            if not entries:
+                log("No active curl-manager transfers to checkpoint. You can update the app.");return
+            if args.stay:
+                folder=Path(entries[0]["source"]).parent
+                for item in entries:
+                    src=Path(item["source"]);require(src.parent.is_dir(),"Original volume missing")
+                    require(not src.is_symlink() and (not src.exists() or regular(src)),"Source is not an ordinary file")
+                    item.update(destination=str(src),device=src.parent.stat().st_dev)
+            else:
+                folder=(args.folder.resolve(strict=True) if args.folder else choose_folder());require(folder.is_dir(),"Select a directory")
+                names=set();needed=0
+                for item in entries:
+                    src=Path(item["source"]);dst=folder/src.name
+                    require(src.resolve()!=dst.resolve(),"A transfer is already in that folder")
+                    require(dst.name.casefold() not in names and not dst.exists() and not dst.is_symlink(),"Destination filename conflict: "+dst.name)
+                    require(not src.is_symlink() and (not src.exists() or regular(src)),"Source is not an ordinary file")
+                    names.add(dst.name.casefold());item["destination"]=str(dst)
+                    if src.exists():needed+=src.stat().st_size
+                require(shutil.disk_usage(folder).free>=needed,"Not enough free space for the partial files")
+                confirm(len(entries),folder)
             state=dict(format=1,ready=False,folder=str(folder),device=folder.stat().st_dev,entries=entries)
             write_state(HANDOFF,state)
         migrate(entries,state,folder)
-    log("Migration ready. Select curl-manager → Check for Updates. Version 0.1.2 will resume the transferred files automatically.")
+    log("Migration ready. Select curl-manager → Check for Updates. The updated app will resume the checkpointed files.")
 
 if __name__=="__main__":
     try:main()

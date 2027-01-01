@@ -46,6 +46,18 @@ class MigrationTests(unittest.TestCase):
                 migration.migrate([entry],state,target)
             kill.assert_called_once();self.assertFalse(source.exists());self.assertEqual(dest.read_bytes(),b"verified data")
             self.assertTrue(json.loads(handoff.read_text())["ready"])
+    def test_checkpoint_keeps_existing_partial_at_same_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/"original.bin";source.write_bytes(b"partial data")
+            handoff=root/"handoff.json"
+            entry=dict(id="test",pid=10,source=str(source),destination=str(source),device=root.stat().st_dev,stage="stopped")
+            state=dict(format=1,ready=False,folder=str(root),device=root.stat().st_dev,entries=[entry])
+            with patch.object(migration,"HANDOFF",handoff),patch.object(migration,"copy_verified") as copy:
+                migration.migrate([entry],state,root)
+            copy.assert_not_called()
+            self.assertEqual(source.read_bytes(),b"partial data")
+            self.assertEqual(entry["size"],len(b"partial data"))
+            self.assertTrue(json.loads(handoff.read_text())["ready"])
     def test_source_retained_if_copy_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);source=root/"original.bin";source.write_bytes(b"partial data")

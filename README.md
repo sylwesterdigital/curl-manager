@@ -13,8 +13,8 @@ cd ~/Documents/works/curl-manager
 mkdir -p updates
 cp ~/Downloads/watch-updates.sh .
 chmod +x watch-updates.sh
-cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.2.zip updates/
-./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.2.zip
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.3.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.3.zip
 ./watch-updates.sh --configure --profile CurlManagerNotary
 ./watch-updates.sh --once
 ```
@@ -63,13 +63,13 @@ curl -L --retry 3 --limit-rate 10M -o dataset.tar.gz 'https://example.org/data/d
 
 A command can use quoted arguments and backslash-newline continuation. Relative output and input paths are interpreted in the selected working folder. If no -o is given, use the URL filename. The UI shows the actual destination before launch. It will not overwrite an existing regular file on initial start unless `-C -` is explicitly requested; use a different filename for a fresh transfer. Do not resume a file unless it belongs to the same unchanged resource and the server supports range requests. Restart from zero requires confirmation.
 
-The 12 cURL meter fields show actual values from stderr. Output is read immediately from the process pipe and the live panel is visible by default. Verbose (-v) is enabled by default and can be switched off for each command. The process PID, time since last output, elapsed clock and on-disk bytes update during a connection or stall, independent of cURL meter parsing. If native speed is not yet available, the UI labels its filesystem throughput estimate as Disk rate, not network speed. On Disk is filesystem size. With unknown lengths the bar is indeterminate. In resumed downloads, the native meter represents the remaining range; the disk-size field shows accumulated bytes. The live terminal follows the newest records and can be collapsed per row. Verbose request details may be sensitive; they are retained in memory only.
+Every transfer has an always-visible compact row with its file name, state, progress, downloaded bytes, estimated total, speed, ETA, destination and Resume/Move & Resume controls. Expand the details chevron for the 12 native cURL statistics and optional terminal output. Verbose output is opt-in. On resumed downloads, cURL reports the remaining request; overall file progress is estimated from the rounded transfer total plus the original byte offset and marked with ~. Unknown totals remain unknown. Logs remain in RAM.
 
 ## Scope
 
 This release handles one HTTP(S) GET file per command, with commonly used cURL options for archive downloads. It supports -o, -O, -L, -C -, retry, speed limit, headers, cookies, referer, proxy and common connection options. It uses /usr/bin/curl even if the pasted command points at a Homebrew curl. It follows redirects, fails on HTTP errors, disables URL globbing and .curlrc, and forces the classic progress meter. The supported options are enumerated by the native parser. It does not run shell expressions, pipelines, arbitrary programs, multiple URLs per command, remote header filenames, upload/POST requests, --config, terminal-dependent prompts or curl's --parallel. The app can run multiple independent transfers concurrently instead.
 
-History (destination, group, query-free source label, status, progress) is saved in a private local file at `~/Library/Application Support/curl-manager/history.json`; full commands, headers, cookies and raw output remain only in RAM (though cURL's process arguments are visible to local process inspection). Host/path metadata may itself be sensitive. After a full quit, re-paste the command with -C - to resume rather than using a saved secret URL. Stop/resume/restart buttons work while the app is open. Clear history does not delete any downloaded files.
+History (destination, group, query-free source label, status, progress) is stored in private local JSON at `~/Library/Application Support/curl-manager/history.json`. The full parsed command (including sensitive URL, cookies and headers, if any) is retained in macOS Keychain; raw logs remain in memory. Paused transfers created or recovered in 0.1.3 can resume after a full quit. Older rows without a saved command ask for the original command once; match the same unchanged resource, including any necessary credentials, to preserve the existing bytes. Clear history removes only completed entries and does not delete downloaded files.
 
 No app-specific Apple passwords, download credentials, session history, or downloaded archives belong in the Git repo or public releases. Downloads should be placed outside this source repository.
 
@@ -86,16 +86,16 @@ The development build is locally ad-hoc signed and not notarized; Sparkle is dis
 For future release generation, bump `app/Version.xcconfig` marketing version and build number, update `app/RELEASE_NOTES.md`, then run `python3 app/scripts/package-update.py --output /path/to/releases`.
 
 
-## Move & Resume (0.1.2)
+## Move & Resume
 
-Choose **Move & Resume** in a transfer row, select a destination folder (including external volumes), and confirm. The app pauses the cURL writer, copies and verifies partial bytes, retains the original on copy failure, switches the output path and resumes using HTTP Range. After verified copy and persisted new location the old copy is removed when safe. A remote server must support the same unchanged resource and ranges.
+Choose **Move & Resume** on an active or paused row, select a destination folder and confirm. The app pauses a writer if needed, copies and verifies partial bytes, updates the saved command and history, releases the original copy when safe, and resumes using HTTP Range. The destination must be mounted and the server must support the same unchanged resource and ranges.
 
-### One-time migration from versions 0.1.0 and 0.1.1
+### Upgrade from 0.1.2 with active downloads
 
-Build/publish 0.1.2 with the watcher while existing transfers continue. Once the release is published, run this command in the repository:
+Publish the new release with the watcher while downloads continue. Once published, run from the repository:
 
 ```bash
-python3 app/scripts/migrate-active.py
+python3 app/scripts/migrate-active.py --stay
 ```
 
-Pick the portable folder and confirm. The helper reads the exact argv of this user's curl-manager child processes (not arbitrary terminal cURL processes), journals their commands in a private temporary file, pauses them, verifies the copied bytes, and queues resumption. It never overwrites an existing destination. Once it reports Migration ready, use **Check for Updates** in the old app. When 0.1.2 launches, it imports and resumes the transfers automatically and clears the handoff file after successful import. The selected folder becomes the default for future transfers. If the helper is interrupted, rerun the same command to continue; original data is preserved until a verified copy is published and journaled. If the portable volume is disconnected, reconnect it and retry the migration in the app. This bridge is not required for later Move & Resume actions. Temporary argv may contain credentials; the handoff is mode 0600 in Application Support, never included in source or logs. If macOS refuses process inspection, the helper stops without touching a transfer.
+The helper saves exact arguments of active curl-manager child processes to a private temporary handoff, pauses them, and leaves all files in their existing destinations. Then choose **Check for Updates** in the old app. The updated app imports and resumes these transfers. A paused legacy row has no live process to inspect; Resume or Move & Resume opens the recovery dialog if necessary. For past versions whose active files still need to move, omit --stay to choose a new destination. Later updates can checkpoint the active commands saved in Keychain without this helper. If a server refuses Range requests or a signed URL expires, the partial file is retained; it cannot safely be completed until the source is available again.

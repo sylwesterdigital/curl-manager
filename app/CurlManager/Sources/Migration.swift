@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import CryptoKit
+import Security
 
 struct MigrationEntry: Codable {
     let id: UUID
@@ -11,6 +12,7 @@ struct MigrationEntry: Codable {
     let stage: String
     let size: Int64
     let completed: Bool
+    var device: Int64? = nil
 }
 struct MigrationHandoff: Codable {
     let format: Int
@@ -69,4 +71,51 @@ enum VerifiedMove {
         try fm.moveItem(at: tmp, to: target)
         return written
     }
+}
+
+// Keep sensitive URLs, cookies and headers out of plain JSON history.
+protocol CommandVault: AnyObject {
+    func save(_ spec: DownloadSpec, id: UUID) throws
+    func load(_ id: UUID) throws -> DownloadSpec?
+    func remove(_ id: UUID)
+}
+
+final class MemoryCommandVault: CommandVault {
+    private var items: [UUID: DownloadSpec] = [:]
+    func save(_ spec: DownloadSpec, id: UUID) throws { items[id] = spec }
+    func load(_ id: UUID) throws -> DownloadSpec? { items[id] }
+    func remove(_ id: UUID) { items[id] = nil }
+}
+
+final class KeychainCommandVault: CommandVault {
+    private func query(_ id: UUID) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.sylwesterdigital.curl-manager.transfer",
+         kSecAttrAccount as String: id.uuidString]
+    }
+    func save(_ spec: DownloadSpec, id: UUID) throws {
+        let data = try JSONEncoder().encode(spec)
+        let q = query(id)
+        let changes: [String: Any] = [kSecValueData as String: data]
+        var status = SecItemUpdate(q as CFDictionary, changes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = q
+            item[kSecValueData as String] = data
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw CommandError("Could not save the transfer command in Keychain (\(status)).") }
+    }
+    func load(_ id: UUID) throws -> DownloadSpec? {
+        var q = query(id)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else {
+            throw CommandError("Could not read the transfer command from Keychain (\(status)).")
+        }
+        return try JSONDecoder().decode(DownloadSpec.self, from: data)
+    }
+    func remove(_ id: UUID) { SecItemDelete(query(id) as CFDictionary) }
 }

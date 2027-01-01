@@ -1,7 +1,7 @@
-# curl-manager 0.1.2
+# curl-manager 0.1.3
 
-- Move & Resume directly from an active transfer row. Pause the writer, copy and byte-verify partial data, switch destination and resume. Free the original space after verification.
-- One-time migration helper for active 0.1.0/0.1.1 processes. Select a portable folder, migrate exact commands and partial files, then install the Sparkle update to resume automatically.
-- Private handoff is consumed on launch; select Retry migration if the destination is unavailable. The target folder becomes the default for new jobs.
-- Extended native tests cover live transfers, cross-folder Move & Resume, bridge import, and exact downloaded bytes.
-- Release build uses distributable permissions for nested Sparkle binaries instead of inheriting the watcher's private umask. Older archives may still require a full Sparkle update.
+- Compact, always-visible transfer rows: file, progress, downloaded/total bytes, speed, ETA, destination and controls. Details and terminal output are optional.
+- Paused rows always offer Resume and Move & Resume. A recovery dialog accepts the original command for older rows whose command was not retained; it does not replace the partial filename.
+- Commands are stored in macOS Keychain, not history JSON; future paused transfers can resume after relaunch. Clear history preserves unfinished rows.
+- Update checkpoint pauses and resumes active transfers through subsequent Sparkle updates. The one-time --stay helper preserves active downloads from 0.1.2 without moving their files.
+- Native tests cover legacy recovery, retained commands, move and resume, and update checkpoint.

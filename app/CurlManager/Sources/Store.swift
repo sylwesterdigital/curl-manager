@@ -18,6 +18,7 @@ struct Transfer: Codable, Identifiable {
     var meter = CurlMeter()
     var exitCode: Int32? = nil
     var resumed = false
+    var resumeOffset: Int64? = nil
     var diskBytes: Int64 = 0
     var message = ""
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
@@ -50,12 +51,14 @@ final class TransferStore: ObservableObject {
     private var specs: [UUID: DownloadSpec] = [:]
     private var processes: [UUID: Process] = [:]
     private var lastSave = Date.distantPast
+    private let vault: CommandVault
     private let history: URL
     private let persistPreferences: Bool
     private let fm = FileManager.default
     var activeCount: Int { jobs.filter { $0.status.active || moving[$0.id] != nil }.count }
 
-    init(historyOverride: URL? = nil, directoryOverride: URL? = nil) {
+    init(historyOverride: URL? = nil, directoryOverride: URL? = nil, commandVault: CommandVault? = nil) {
+        vault = commandVault ?? (historyOverride == nil ? KeychainCommandVault() as CommandVault : MemoryCommandVault())
         persistPreferences = historyOverride == nil
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         history = historyOverride ?? base.appendingPathComponent("curl-manager", isDirectory: true).appendingPathComponent("history.json")
@@ -69,7 +72,7 @@ final class TransferStore: ObservableObject {
                 jobs = try JSONDecoder().decode([Transfer].self, from: Data(contentsOf: history))
                 for i in jobs.indices where jobs[i].status.active {
                     jobs[i].status = .interrupted
-                    jobs[i].message = "App closed unexpectedly. Re-paste command with -C - to resume."
+                    jobs[i].message = "App closed unexpectedly. Partial file retained."
                 }
             }
         } catch { storageError = "History could not be read: \(error.localizedDescription)" }
@@ -101,6 +104,7 @@ final class TransferStore: ObservableObject {
         }
         var transfer = Transfer(id: id, group: spec.group, source: spec.sourceLabel,
                                 path: dest.path, created: Date(), status: completed ? .completed : .starting)
+        try vault.save(spec, id: transfer.id)
         specs[transfer.id] = spec
         if completed {
             transfer.diskBytes = diskSize(dest.path); transfer.meter.percent = 100
@@ -110,15 +114,48 @@ final class TransferStore: ObservableObject {
         if completed { persist() } else { launch(transfer.id, resume: spec.initialResume) }
     }
 
-    func canRetry(_ id: UUID) -> Bool { specs[id] != nil && moving[id] == nil }
-    func canMove(_ id: UUID) -> Bool { specs[id] != nil && moving[id] == nil }
+    func restoreCommand(_ id: UUID) -> Bool {
+        if specs[id] != nil { return true }
+        guard let job = jobs.first(where: { $0.id == id }) else { return false }
+        do {
+            guard let spec = try vault.load(id) else { return false }
+            guard spec.sourceLabel == job.source, spec.destination.path == job.path else {
+                throw CommandError("Saved command does not match the recorded file.")
+            }
+            specs[id] = spec
+            return true
+        } catch {
+            update(id) { $0.message = error.localizedDescription }
+            return false
+        }
+    }
+    func canRetry(_ id: UUID) -> Bool { moving[id] == nil && restoreCommand(id) }
+    func canMove(_ id: UUID) -> Bool { moving[id] == nil && restoreCommand(id) }
+    func attach(_ id: UUID, command: String) throws {
+        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, moving[id] == nil else {
+            throw CommandError("Transfer is not paused.")
+        }
+        let path = URL(fileURLWithPath: job.path)
+        let parsed = try CurlCommand.parse(command, directory: path.deletingLastPathComponent(), verbose: false)
+        guard parsed.sourceLabel == job.source else {
+            throw CommandError("Command URL does not match this transfer's recorded source.")
+        }
+        let spec = parsed.relocated(to: path)
+        try vault.save(spec, id: id)
+        specs[id] = spec
+        update(id) { $0.message = "" }
+        persist()
+    }
     func retry(_ id: UUID, resume: Bool) {
-        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, specs[id] != nil, moving[id] == nil else { return }
+        guard let job = jobs.first(where: { $0.id == id }), !job.status.active, restoreCommand(id), moving[id] == nil else { return }
         if jobs.contains(where: { $0.id != id && $0.status.active && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == URL(fileURLWithPath: job.path).resolvingSymlinksInPath() }) {
             update(id) { $0.message = "Another transfer is writing this file." }; return
         }
         if let type = (try? fm.attributesOfItem(atPath: job.path))?[.type] as? FileAttributeType, type != .typeRegular {
             update(id) { $0.message = "Destination is not a regular file." }; return
+        }
+        if resume && job.diskBytes > 0 && diskSize(job.path) < job.diskBytes {
+            update(id) { $0.message = "Partial file is missing or shorter than recorded. Check the original volume." }; return
         }
         launch(id, resume: resume)
     }
@@ -146,6 +183,7 @@ final class TransferStore: ObservableObject {
         update(id) {
             $0.status = .starting; $0.meter = CurlMeter(); $0.exitCode = nil
             $0.resumed = resume; $0.message = ""; $0.diskBytes = diskSize($0.path)
+            $0.resumeOffset = resume ? $0.diskBytes : 0
         }
         do {
             try process.run()
@@ -202,10 +240,10 @@ final class TransferStore: ObservableObject {
                 self.update(id) {
                     $0.diskBytes = size
                     $0.exitCode = code
-                    if $0.status == .stopping {
-                        $0.status = .stopped; $0.message = "Partial file retained."
-                    } else if code == 0 {
+                    if code == 0 {
                         $0.status = .completed; $0.meter.percent = 100; $0.message = ""
+                    } else if $0.status == .stopping {
+                        $0.status = .stopped; $0.message = "Partial file retained."
                     } else {
                         $0.status = .failed; $0.message = "curl exited with code \(code). See terminal output."
                     }
@@ -297,6 +335,10 @@ final class TransferStore: ObservableObject {
     private func beginMove(_ id: UUID) {
         guard let target = moveTargets[id], let spec = specs[id], let job = jobs.first(where: { $0.id == id }),
               processes[id] == nil else { return }
+        if job.diskBytes > 0 && diskSize(job.path) < job.diskBytes {
+            moveTargets[id] = nil; moving[id] = nil
+            update(id) { $0.message = "Original partial file is missing or shorter than recorded." }; return
+        }
         let wasComplete = job.status == .completed
         let original = spec.destination
         moving[id] = "Copying and verifying partial file…"
@@ -314,7 +356,14 @@ final class TransferStore: ObservableObject {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
-                    self.specs[id] = spec.relocated(to: target)
+                    let relocated = spec.relocated(to: target)
+                    do { try self.vault.save(relocated, id: id) }
+                    catch {
+                        self.moveTargets[id] = nil; self.moving[id] = nil
+                        self.update(id) { $0.message = "Verified copy retained; original retained because Keychain save failed." }
+                        self.persist(); return
+                    }
+                    self.specs[id] = relocated
                     self.update(id) { $0.path = target.path; $0.diskBytes = size; $0.message = "Verified destination." }
                     self.persist()
                     // Free SSD space only after the verified destination is
@@ -372,7 +421,7 @@ final class TransferStore: ObservableObject {
                     }
                     let folderAttributes = try fm.attributesOfItem(atPath: folder.path)
                     guard let device = folderAttributes[.systemNumber] as? NSNumber,
-                          device.int64Value == handoff.device else { throw CommandError("The destination volume has changed or is not mounted.") }
+                          device.int64Value == (entry.device ?? handoff.device) else { throw CommandError("The destination volume has changed or is not mounted.") }
                     if fm.fileExists(atPath: spec.destination.path) {
                         let size = try VerifiedMove.size(spec.destination)
                         if jobs.contains(where: { $0.id == entry.id && $0.path == entry.destination }) {
@@ -383,7 +432,10 @@ final class TransferStore: ObservableObject {
                     if jobs.first(where: { $0.id == entry.id })?.status == .failed {
                         throw CommandError("Could not start migrated process; handoff retained.")
                     }
-                    directory = folder
+                    if entry.source != entry.destination { directory = folder }
+                    for old in jobs where old.id != entry.id && old.path == entry.source && !old.status.active {
+                        specs[old.id] = nil; vault.remove(old.id)
+                    }
                     jobs.removeAll { $0.id != entry.id && $0.path == entry.source && !$0.status.active }
                     persist()
                 } catch { errors.append(URL(fileURLWithPath: entry.destination).lastPathComponent + ": " + error.localizedDescription) }
@@ -395,13 +447,42 @@ final class TransferStore: ObservableObject {
         } catch { migrationError = "Migration pending: " + error.localizedDescription }
     }
 
+    private var updateCheckpoint: URL { history.deletingLastPathComponent().appendingPathComponent("resume-after-update.json") }
+    func pauseForUpdate() throws {
+        guard !isMigrating else { throw CommandError("A transfer is being moved.") }
+        let ids = jobs.filter { $0.status.active && $0.status != .stopping }.map(\.id)
+        for id in ids {
+            guard restoreCommand(id), let spec = specs[id] else {
+                throw CommandError("An active command could not be saved.")
+            }
+            try vault.save(spec, id: id)
+        }
+        persist()
+        guard storageError == nil else { throw CommandError("History could not be saved.") }
+        try JSONEncoder().encode(ids).write(to: updateCheckpoint, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: updateCheckpoint.path)
+        stopAll()
+    }
+    func resumeAfterUpdate() {
+        guard fm.fileExists(atPath: updateCheckpoint.path) else { return }
+        do {
+            let ids = try JSONDecoder().decode([UUID].self, from: Data(contentsOf: updateCheckpoint))
+            for id in ids {
+                if let job = jobs.first(where: { $0.id == id }), !job.status.active, job.status != .completed {
+                    retry(id, resume: true)
+                }
+            }
+            try fm.removeItem(at: updateCheckpoint)
+        } catch { storageError = "Update resume checkpoint could not be read." }
+    }
+
     func remove(_ id: UUID) {
         guard let job = jobs.first(where: { $0.id == id }), !job.status.active, moving[id] == nil else { return }
-        jobs.removeAll { $0.id == id }; specs[id] = nil; logs[id] = nil; persist()
+        jobs.removeAll { $0.id == id }; specs[id] = nil; vault.remove(id); logs[id] = nil; persist()
     }
     func clearFinished() {
-        let removable = Set(jobs.filter { !$0.status.active && moving[$0.id] == nil }.map(\.id))
-        for id in removable { specs[id] = nil; logs[id] = nil }
+        let removable = Set(jobs.filter { $0.status == .completed && moving[$0.id] == nil }.map(\.id))
+        for id in removable { specs[id] = nil; vault.remove(id); logs[id] = nil }
         jobs.removeAll { removable.contains($0.id) }; persist()
     }
     func persist() {

@@ -49,7 +49,7 @@ enum CommandLexer {
     }
 }
 
-struct DownloadSpec {
+struct DownloadSpec: Codable {
     let url: URL
     let arguments: [String]
     let destination: URL

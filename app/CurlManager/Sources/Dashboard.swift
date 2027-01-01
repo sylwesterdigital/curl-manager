@@ -32,7 +32,6 @@ struct Dashboard: View {
     @ObservedObject var store: TransferStore
     @State private var filter: TransferFilter = .all
     @State private var adding = false
-    @State private var collapsed: Set<String> = []
     @State private var confirmingClear = false
 
     private var visible: [Transfer] {
@@ -40,7 +39,7 @@ struct Dashboard: View {
             switch filter {
             case .all: return true
             case .active: return $0.status.active
-            case .finished: return !$0.status.active
+            case .finished: return $0.status == .completed
             }
         }
     }
@@ -58,7 +57,7 @@ struct Dashboard: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Transfers").font(.title2.weight(.semibold))
+                    Text("Transfers").font(.headline)
                     HStack(spacing: 6) {
                         Circle().fill(store.activeCount > 0 ? Color.green : Color.secondary).frame(width: 6, height: 6)
                         Text("\(store.activeCount) active · \(store.jobs.filter { $0.status == .completed }.count) complete")
@@ -72,7 +71,7 @@ struct Dashboard: View {
                 Button { adding = true } label: {
                     Label("New transfer", systemImage: "plus")
                 }.buttonStyle(.borderedProminent).keyboardShortcut("n", modifiers: .command)
-            }.padding(.horizontal, 20).padding(.vertical, 16)
+            }.padding(.horizontal, 12).padding(.vertical, 8)
             Divider()
             if let error = store.storageError {
                 Text(error).font(.caption).foregroundStyle(.orange).padding(8)
@@ -95,30 +94,17 @@ struct Dashboard: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 15) {
+                    LazyVStack(alignment: .leading, spacing: 5) {
                         ForEach(groups) { group in
-                            VStack(alignment: .leading, spacing: 7) {
-                                Button {
-                                    if collapsed.contains(group.id) { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: collapsed.contains(group.id) ? "chevron.right" : "chevron.down")
-                                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 10)
-                                        Text(group.id).font(.system(size: 13, weight: .semibold, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                                        Text("\(group.transfers.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        Spacer()
-                                        let active = group.transfers.filter { $0.status.active }.count
-                                        if active > 0 { Text("\(active) active").font(.caption).foregroundStyle(.green) }
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(.plain)
-                                if !collapsed.contains(group.id) {
-                                    ForEach(group.transfers) { job in
-                                        TransferRow(job: job, store: store)
-                                    }
-                                }
+                            if group.transfers.count > 1 {
+                                Text(group.id).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle).padding(.top, 4)
+                            }
+                            ForEach(group.transfers) { job in
+                                TransferRow(job: job, store: store)
                             }
                         }
-                    }.padding(20)
+                    }.padding(10)
                 }
             }
             Divider()
@@ -130,10 +116,10 @@ struct Dashboard: View {
                     Text("Default folder: " + store.directory.path).lineLimit(1).truncationMode(.middle)
                 }.buttonStyle(.plain).help("Change default download folder")
                 Spacer()
-                Button("Stop all") { store.stopAll() }.disabled(store.activeCount == 0)
-                Button("Clear history") { confirmingClear = true }.disabled(!store.jobs.contains { !$0.status.active })
+                Button("Pause all") { store.stopAll() }.disabled(store.activeCount == 0)
+                Button("Clear history") { confirmingClear = true }.disabled(!store.jobs.contains { $0.status == .completed })
             }.font(.caption).padding(.horizontal, 20).padding(.vertical, 10)
-        }.frame(minWidth: 880, minHeight: 480)
+        }.frame(minWidth: 780, minHeight: 260)
         .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $adding) { AddTransfer(store: store, presented: $adding) }
         .onReceive(NotificationCenter.default.publisher(for: .newTransfer)) { _ in adding = true }
@@ -147,10 +133,14 @@ struct Dashboard: View {
 struct TransferRow: View {
     let job: Transfer
     @ObservedObject var store: TransferStore
-    @State private var showLog = true
+    @State private var showDetails = false
+    @State private var showLog = false
     @State private var confirmingRestart = false
     @State private var moveFolder: URL? = nil
     @State private var confirmingMove = false
+    @State private var recovering = false
+    @State private var recoveryMoves = false
+    @State private var recoveryRestarts = false
 
     private var current: LiveTransfer? { store.live[job.id] }
     private var elapsed: String {
@@ -159,11 +149,11 @@ struct TransferRow: View {
         let sec = Int(sample.elapsed)
         return String(format: "%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60)
     }
-    private var activity: String {
-        guard let sample = current else { return job.status.label }
-        let now = ProcessInfo.processInfo.systemUptime
-        let output = sample.lastOutput.map { "output " + String(Int(max(0, now - $0))) + "s ago" } ?? "waiting for cURL output"
-        return "PID \(sample.pid) · " + output
+    private var speed: String {
+        guard job.status.active else { return "—" }
+        if job.meter.currentSpeed != "—" { return job.meter.currentSpeed + "B/s" }
+        if let sample = current { return formattedSize(Int64(sample.diskRate)) + "/s disk" }
+        return "—"
     }
     private var tint: Color {
         switch job.status {
@@ -173,38 +163,92 @@ struct TransferRow: View {
         case .stopped, .interrupted, .stopping: return .orange
         }
     }
+    // Curl's meter is for the remaining request when resumed. Add the
+    // original byte offset to estimate total-file progress from its rounded total.
+    private var remainingTotal: Double? {
+        let value = job.meter.total
+        guard !value.isEmpty else { return nil }
+        let suffixes = ["k": 1, "K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6]
+        if let last = value.last, let exponent = suffixes[String(last)],
+           let count = Double(value.dropLast()), count > 0 {
+            let size = count * pow(1024.0, Double(exponent))
+            return size.isFinite && size < Double(Int64.max) ? size : nil
+        }
+        guard let size = Double(value), size > 0, size < Double(Int64.max) else { return nil }
+        return size
+    }
+    private var fullTotal: Double? {
+        if job.status == .completed { return Double(job.diskBytes) }
+        guard let total = remainingTotal else { return nil }
+        if job.resumed && job.resumeOffset == nil { return nil }
+        let size = total + Double(job.resumeOffset ?? 0)
+        return size < Double(Int64.max) ? size : nil
+    }
+    private var fraction: Double? {
+        if job.status == .completed { return 1 }
+        if let total = fullTotal, total > 0 {
+            return min(0.999, max(0, Double(job.diskBytes) / total))
+        }
+        if !job.resumed { return job.meter.fraction }
+        return nil
+    }
+    private var percentage: String {
+        if job.status == .completed { return "100%" }
+        guard let value = fraction else { return "—" }
+        return (job.resumed ? "~" : "") + "\(Int(value * 100))%"
+    }
+    private var totalText: String {
+        guard let total = fullTotal else { return "?" }
+        return formattedSize(Int64(total))
+    }
+    private var status: String {
+        if let moving = store.moving[job.id] { return moving }
+        return job.status == .stopped || job.status == .interrupted ? "Paused" : job.status.label
+    }
+    private func resume(move: Bool) {
+        if !store.restoreCommand(job.id) {
+            recoveryMoves = move; recoveryRestarts = false; recovering = true
+        } else if move {
+            pickMove()
+        } else {
+            store.retry(job.id, resume: true)
+        }
+    }
+    private func pickMove() {
+        if let chosen = chooseFolder(store.directory) {
+            moveFolder = chosen; confirmingMove = true
+        }
+    }
     private func stat(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-            Text(value).font(.system(size: 12, weight: .medium, design: .monospaced)).lineLimit(1)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 11, design: .monospaced)).lineLimit(1)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
-                Circle().fill(tint).frame(width: 7, height: 7)
+                Circle().fill(tint).frame(width: 6, height: 6)
                 Text(job.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     .help(job.path)
-                Text(store.moving[job.id] ?? job.status.label).font(.caption).foregroundStyle(tint)
-                Spacer()
-                Button { showLog.toggle() } label: {
-                    Label(showLog ? "Hide output" : "Live output", systemImage: "terminal")
-                }.buttonStyle(.borderless)
-                if store.canMove(job.id) {
-                    Button {
-                        if let chosen = chooseFolder(URL(fileURLWithPath: job.path).deletingLastPathComponent()) {
-                            moveFolder = chosen; confirmingMove = true
-                        }
-                    } label: { Label("Move & Resume", systemImage: "folder.badge.plus") }
+                Text(status).font(.caption).foregroundStyle(tint).lineLimit(1)
+                Spacer(minLength: 6)
+                if job.status != .completed {
+                    if job.status.active {
+                        Button { store.stop(job.id) } label: { Label("Pause", systemImage: "pause.fill") }
+                            .disabled(job.status == .stopping || store.moving[job.id] != nil)
+                    } else {
+                        Button { resume(move: false) } label: { Label("Resume", systemImage: "play.fill") }
+                            .disabled(store.moving[job.id] != nil)
+                    }
+                    Button { resume(move: true) } label: { Label("Move & Resume", systemImage: "folder.badge.plus") }
+                        .disabled(store.moving[job.id] != nil || job.status == .stopping)
                 }
-                if job.status.active {
-                    Button { store.stop(job.id) } label: { Image(systemName: "stop.fill") }
-                        .help("Stop and retain partial file").disabled(job.status == .stopping || store.moving[job.id] != nil)
-                } else if job.status != .completed && store.canRetry(job.id) {
-                    Button { store.retry(job.id, resume: true) } label: { Label("Resume", systemImage: "play.fill") }.help("Resume using curl -C -")
-                }
+                Button { showDetails.toggle(); if !showDetails { showLog = false } } label: {
+                    Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                }.buttonStyle(.borderless).help(showDetails ? "Hide details" : "Show details")
                 Menu {
-                    Button(showLog ? "Hide terminal output" : "Show terminal output") { showLog.toggle() }
+                    Button(showLog ? "Hide terminal output" : "Show terminal output") { showLog.toggle(); if showLog { showDetails = true } }
                     Button("Reveal in Finder") {
                         let file = URL(fileURLWithPath: job.path)
                         if FileManager.default.fileExists(atPath: file.path) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
@@ -212,75 +256,109 @@ struct TransferRow: View {
                     }
                     Button("Open file") { NSWorkspace.shared.open(URL(fileURLWithPath: job.path)) }
                         .disabled(job.status != .completed || !FileManager.default.fileExists(atPath: job.path))
-                    Button("Restart from zero…") { confirmingRestart = true }.disabled(job.status.active || !store.canRetry(job.id))
+                    Button("Restart from zero…") { if store.restoreCommand(job.id) { confirmingRestart = true } else { recoveryMoves = false; recoveryRestarts = true; recovering = true } }
+                        .disabled(job.status.active || store.moving[job.id] != nil)
                     Divider()
-                    Button("Remove from history", role: .destructive) { store.remove(job.id) }.disabled(job.status.active || store.moving[job.id] != nil)
+                    Button("Remove from history", role: .destructive) { store.remove(job.id) }
+                        .disabled(job.status.active || store.moving[job.id] != nil)
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "folder").foregroundStyle(.secondary)
-                Text(URL(fileURLWithPath: job.path).deletingLastPathComponent().path)
-                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    .textSelection(.enabled)
-                Spacer()
-                Text(activity).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            }.controlSize(.small)
             HStack(spacing: 10) {
-                if job.status == .completed {
-                    ProgressView(value: 1.0).progressViewStyle(.linear).tint(tint)
-                } else if let fraction = job.meter.fraction {
+                if let fraction = fraction {
                     ProgressView(value: fraction).progressViewStyle(.linear).tint(tint)
                 } else if job.status.active {
                     ProgressView().progressViewStyle(.linear).tint(tint)
                 } else {
                     ProgressView(value: 0.0).progressViewStyle(.linear).tint(tint)
                 }
-                Text(job.status == .completed ? "100%" : job.meter.fraction != nil ? "\(job.meter.percent)%" : "—")
-                    .font(.system(size: 12, weight: .medium, design: .monospaced)).frame(width: 45, alignment: .trailing)
-            }
-            HStack(spacing: 8) {
-                stat("Total", job.meter.total)
-                stat("Received", job.meter.received)
-                stat("% Received", job.meter.percentReceived == "—" ? "—" : job.meter.percentReceived + "%")
-                stat("Uploaded", job.meter.upload)
-                stat("% Xferd", job.meter.percentXfer == "—" ? "—" : job.meter.percentXfer + "%")
-                stat("Avg Dload", job.meter.averageDownload)
-            }
-            HStack(spacing: 8) {
-                stat("Avg Upload", job.meter.averageUpload)
-                stat("Time Total", job.meter.totalTime)
-                stat("Time Spent", elapsed)
-                stat("Time Left", job.meter.left)
-                if current != nil && job.meter.currentSpeed == "—" {
-                    stat("Disk rate", formattedSize(Int64(current?.diskRate ?? 0)) + "/s")
-                } else {
-                    stat("Current Speed", job.status.active ? job.meter.currentSpeed : "—")
-                }
-                stat("On Disk", formattedSize(job.diskBytes))
-            }
-            if job.resumed {
-                Text("Resume: cURL reports the remaining transfer, not the original full file.").font(.caption2).foregroundStyle(.secondary)
-            }
-            if !job.message.isEmpty {
-                Text(job.message).font(.caption).foregroundStyle(job.status == .failed ? Color.red : Color.secondary)
-            }
-            if showLog {
+                Text(percentage).frame(width: 48, alignment: .trailing)
+                Text(formattedSize(job.diskBytes) + " / " + totalText).frame(width: 147, alignment: .trailing)
+                Text(speed).frame(width: 112, alignment: .trailing)
+                Text("ETA " + (job.status.active ? job.meter.left : "—")).frame(width: 105, alignment: .trailing)
+            }.font(.system(size: 11, design: .monospaced)).monospacedDigit()
+            HStack(spacing: 5) {
+                Image(systemName: "folder").foregroundStyle(.secondary)
+                Text(URL(fileURLWithPath: job.path).deletingLastPathComponent().path)
+                    .lineLimit(1).truncationMode(.middle).help(job.path)
+                Spacer()
+                if !job.message.isEmpty { Text(job.message).lineLimit(1).help(job.message).foregroundStyle(.orange) }
+                Text("Elapsed " + elapsed).monospacedDigit()
+            }.font(.caption2).foregroundStyle(.secondary)
+            if showDetails {
                 Divider()
-                LiveTerminal(lines: store.logs[job.id] ?? [], active: job.status.active)
-
+                HStack {
+                    stat("Request total", job.meter.total); stat("Received", job.meter.received)
+                    stat("% received", job.meter.percentReceived); stat("Uploaded", job.meter.upload)
+                    stat("% transferred", job.meter.percentXfer); stat("Avg download", job.meter.averageDownload)
+                }
+                HStack {
+                    stat("Avg upload", job.meter.averageUpload); stat("Time total", job.meter.totalTime)
+                    stat("Time spent", elapsed); stat("Time left", job.meter.left)
+                    stat("Current speed", speed); stat("On disk", formattedSize(job.diskBytes))
+                }
+                HStack {
+                    if let sample = current {
+                        Text("PID \(sample.pid)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    if job.resumed { Text("Request totals exclude bytes already downloaded.").font(.caption2).foregroundStyle(.secondary) }
+                    Spacer()
+                    Button(showLog ? "Hide output" : "Terminal output") { showLog.toggle() }.controlSize(.small)
+                }
+                if showLog { LiveTerminal(lines: store.logs[job.id] ?? [], active: job.status.active) }
             }
-        }.padding(12)
+        }.padding(8)
         .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45)))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45)))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .sheet(isPresented: $recovering) {
+            RecoverTransfer(job: job, store: store, moving: recoveryMoves, restarting: recoveryRestarts, presented: $recovering) {
+                if recoveryMoves { DispatchQueue.main.async { pickMove() } }
+                else if recoveryRestarts { DispatchQueue.main.async { confirmingRestart = true } }
+                else { store.retry(job.id, resume: true) }
+            }
+        }
         .confirmationDialog("Move and resume this transfer?", isPresented: $confirmingMove, titleVisibility: .visible) {
             Button("Move & Resume") { if let folder = moveFolder { store.move(job.id, to: folder) } }
             Button("Cancel", role: .cancel) {}
-        } message: { Text("Pause, copy and verify the downloaded bytes, then free the original disk space and resume at the new destination.") }
+        } message: { Text("Pause, copy and verify the partial file, then resume at the new destination.") }
         .alert("Restart from zero?", isPresented: $confirmingRestart) {
             Button("Restart and overwrite", role: .destructive) { store.retry(job.id, resume: false) }
             Button("Cancel", role: .cancel) {}
         } message: { Text("The existing file at \(job.path) will be overwritten by cURL.") }
+    }
+}
+
+struct RecoverTransfer: View {
+    let job: Transfer
+    @ObservedObject var store: TransferStore
+    let moving: Bool
+    let restarting: Bool
+    @Binding var presented: Bool
+    let onRecovered: () -> Void
+    @State private var command = ""
+    @State private var error: String? = nil
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Recover paused transfer").font(.headline)
+            Text(job.name).font(.system(.body, design: .monospaced)).lineLimit(2)
+            Text("The older app did not save the original command. Paste the same curl command to reconnect this partial file. Existing bytes and filename will be preserved.")
+                .font(.callout).foregroundStyle(.secondary)
+            TextEditor(text: $command).font(.system(size: 12, design: .monospaced))
+                .frame(height: 130).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.secondary.opacity(0.4)))
+            Button("Paste command") { command = NSPasteboard.general.string(forType: .string) ?? command }
+            if let error = error { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancel") { presented = false }.keyboardShortcut(.cancelAction)
+                Button(moving ? "Choose destination…" : restarting ? "Continue…" : "Resume") {
+                    do {
+                        try store.attach(job.id, command: command)
+                        presented = false; onRecovered()
+                    } catch { self.error = error.localizedDescription }
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(18).frame(width: 560)
     }
 }
 
@@ -318,7 +396,7 @@ struct AddTransfer: View {
     @State private var command = ""
     @State private var folder: URL = FileManager.default.homeDirectoryForCurrentUser
     @State private var destinationPath = ""
-    @State private var verbose = true
+    @State private var verbose = false
     @State private var error: String? = nil
 
     private var original: DownloadSpec? { try? CurlCommand.parse(command, directory: folder, verbose: verbose) }

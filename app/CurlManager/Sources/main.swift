@@ -17,15 +17,15 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 700),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 400),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.title = "curl-manager"
-        window.minSize = NSSize(width: 900, height: 510)
+        window.minSize = NSSize(width: 780, height: 260)
         window.isReleasedWhenClosed = false
         window.contentViewController = NSHostingController(rootView: Dashboard(store: store))
         window.center()
-        window.setFrameAutosaveName("curl-manager-main-window")
+        window.setFrameAutosaveName("curl-manager-compact-window")
         makeMenu()
         observation = store.$jobs.sink { jobs in
             let n = jobs.filter { $0.status.active }.count
@@ -37,6 +37,7 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
         #endif
         showWindow()
         store.importHandoff()
+        store.resumeAfterUpdate()
     }
 
     private func makeMenu() {
@@ -81,10 +82,10 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
     }
     #if CURL_MANAGER_SPARKLE
     @objc private func checkForUpdates() {
-        guard store.activeCount == 0 else {
+        guard !store.isMigrating else {
             let alert = NSAlert()
-            alert.messageText = "Transfers are still running"
-            alert.informativeText = "Wait for downloads to finish or stop them before updating."
+            alert.messageText = "A transfer is being moved"
+            alert.informativeText = "Wait for the verified copy before updating."
             alert.runModal(); return
         }
         updaterController?.checkForUpdates(nil)
@@ -125,14 +126,25 @@ final class CurlManagerDelegate: NSObject, NSApplicationDelegate {
 #if CURL_MANAGER_SPARKLE
 extension CurlManagerDelegate: SPUUpdaterDelegate {
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
-        if store.activeCount > 0 {
+        if store.isMigrating {
             throw NSError(domain: "com.sylwesterdigital.curl-manager.update", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Wait for running downloads before updating."])
+                          userInfo: [NSLocalizedDescriptionKey: "Wait for the verified copy before updating."])
         }
     }
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem, untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
         guard store.activeCount > 0 else { return false }
+        // Sparkle calls this only when an update is ready for installation.
+        // Pause the writers after all resumable commands and IDs are saved.
         pendingInstall = installHandler
+        if !store.isMigrating {
+            do { try store.pauseForUpdate() }
+            catch {
+                let alert = NSAlert()
+                alert.messageText = "Update is waiting for transfers"
+                alert.informativeText = "Could not safely checkpoint active downloads. " + error.localizedDescription
+                alert.runModal()
+            }
+        }
         updateTimer?.invalidate()
         updateTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
             guard let self = self else { timer.invalidate(); return }

@@ -62,7 +62,8 @@ func runIntegrationTest(base: String) throws {
     try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? fm.removeItem(at: folder) }
     let history = folder.appendingPathComponent("state/history.json")
-    let store = TransferStore(historyOverride: history, directoryOverride: folder)
+    let vault = MemoryCommandVault()
+    let store = TransferStore(historyOverride: history, directoryOverride: folder, commandVault: vault)
     defer { store.stopAll() }
     func wait(_ description: String, timeout: TimeInterval = 20, until predicate: () -> Bool) throws {
         let deadline = Date().addingTimeInterval(timeout)
@@ -108,9 +109,13 @@ func runIntegrationTest(base: String) throws {
     let oneData = try Data(contentsOf: movedFolder.appendingPathComponent("one.bin"))
     let twoData = try Data(contentsOf: folder.appendingPathComponent("two.bin"))
     try check(oneData == expected && twoData == expected, "Downloaded bytes mismatch")
-    let saved = TransferStore(historyOverride: history, directoryOverride: folder)
+    let saved = TransferStore(historyOverride: history, directoryOverride: folder, commandVault: vault)
     try check(saved.jobs.count == 2 && saved.jobs.allSatisfy { $0.status == .completed }, "History did not survive reopening")
-    try check(!saved.canRetry(one), "Command should not persist with history")
+    try check(saved.canRetry(one), "Vault did not retain the moved command")
+    let savedCommand = try vault.load(one)
+    try check(savedCommand?.destination.path == movedFolder.appendingPathComponent("one.bin").path, "Vault did not retain the moved path")
+    let rawHistory = try String(contentsOf: history, encoding: .utf8)
+    try check(!rawHistory.contains("--noproxy"), "Command leaked into history")
     let importedFolder = folder.appendingPathComponent("bridge", isDirectory: true)
     try fm.createDirectory(at: importedFolder, withIntermediateDirectories: false)
     let importedFile = importedFolder.appendingPathComponent("bridge.bin")
@@ -130,4 +135,39 @@ func runIntegrationTest(base: String) throws {
     try check(!fm.fileExists(atPath: handoffPath.path), "Consumed migration did not clear temporary arguments")
     let migrated = try Data(contentsOf: importedFile)
     try check(migrated == expected, "Migrated file does not match original fixture")
+    // A previously stopped transfer may have only a safe history record.
+    let legacyFile = folder.appendingPathComponent("legacy.bin")
+    try Data(expected.prefix(32768)).write(to: legacyFile)
+    let legacySpec = try CurlCommand.parse("curl --noproxy '*' -o legacy.bin '\(base)/fixture.bin'", directory: folder)
+    var legacy = Transfer(id: UUID(), group: legacySpec.group, source: legacySpec.sourceLabel,
+                          path: legacyFile.path, created: Date(), status: .stopped)
+    legacy.diskBytes = 32768
+    let legacyHistory = history.deletingLastPathComponent().appendingPathComponent("legacy.json")
+    try JSONEncoder().encode([legacy]).write(to: legacyHistory)
+    let recovered = TransferStore(historyOverride: legacyHistory, directoryOverride: folder, commandVault: vault)
+    try check(!recovered.canRetry(legacy.id), "Legacy transfer unexpectedly has a command")
+    do {
+        try recovered.attach(legacy.id, command: "curl '\(base)/wrong.bin'")
+        throw CommandError("Wrong recovery URL was accepted")
+    } catch let error as CommandError {
+        try check(error.message != "Wrong recovery URL was accepted", error.message)
+    }
+    try recovered.attach(legacy.id, command: "curl --noproxy '*' -o ignored.bin '\(base)/fixture.bin'")
+    recovered.move(legacy.id, to: movedFolder)
+    try wait("legacy move and resume") { recovered.jobs.first?.status == .completed }
+    let recoveredBytes = try Data(contentsOf: movedFolder.appendingPathComponent("legacy.bin"))
+    try check(recoveredBytes == expected && !fm.fileExists(atPath: legacyFile.path), "Legacy migration lost bytes")
+    // The update checkpoint contains IDs only, and restarts exactly the active
+    // transfer with its existing partial file on the next launch.
+    try saved.add("curl --noproxy '*' --limit-rate 64k -o checkpoint.bin '\(base)/fixture.bin'", in: folder, verbose: false)
+    guard let checkpoint = saved.jobs.first(where: { $0.name == "checkpoint.bin" })?.id else { throw CommandError("Missing checkpoint transfer") }
+    try wait("checkpoint partial") { (saved.jobs.first(where: { $0.id == checkpoint })?.diskBytes ?? 0) > 0 && saved.activeCount == 1 }
+    try saved.pauseForUpdate()
+    try wait("checkpoint paused") { saved.activeCount == 0 }
+    let reopened = TransferStore(historyOverride: history, directoryOverride: folder, commandVault: vault)
+    reopened.resumeAfterUpdate()
+    try wait("checkpoint resumed") { reopened.jobs.first(where: { $0.id == checkpoint })?.status == .completed }
+    let checkpointData = try Data(contentsOf: folder.appendingPathComponent("checkpoint.bin"))
+    try check(checkpointData == expected, "Checkpoint resume lost bytes")
+
 }
