@@ -1,1 +1,86 @@
 # curl-manager
+
+Native macOS transfer dashboard (Swift + SwiftUI), backed by the system's real `/usr/bin/curl`. macOS 14+; universal Apple silicon / Intel release.
+
+## First installation (developer workflow)
+
+Prerequisites: Xcode, Python 3.10+, Git, authenticated GitHub CLI (`gh auth login`), Apple Developer ID Application certificate in the login Keychain, and an Apple notarytool Keychain profile. A **public** GitHub repository is required for the Sparkle feed; the watcher checks this and will not change repository visibility.
+
+From the existing clone at `~/Documents/works/curl-manager`, copy the standalone watcher to the repository root and the release ZIP into `updates/` (do not unzip the release manually):
+
+```bash
+cd ~/Documents/works/curl-manager
+mkdir -p updates
+cp ~/Downloads/watch-updates.sh .
+chmod +x watch-updates.sh
+cp ~/Downloads/CURL_MANAGER_RELEASE_v0.1.0.zip updates/
+./watch-updates.sh --check-zip updates/CURL_MANAGER_RELEASE_v0.1.0.zip
+./watch-updates.sh --configure --profile CurlManagerNotary
+./watch-updates.sh --once
+```
+
+If the existing AirPunch notarization Keychain profile is accessible, substitute its name (for example `AirPunchNotary`) instead of creating another. The Developer ID identity is chosen from the local Keychain. If the profile doesn't exist, the watcher calls Apple's interactive credential-storage tool; supply the Apple ID, team and app-specific password directly to that prompt. Do not put them in this repo.
+
+The watcher stages and validates the source archive, runs offline tests, builds arm64 + x86_64, runs the native tests (including concurrent transfers, stop and HTTP Range resume with a loopback fixture), signs, notarizes and staples the app and DMG, creates a signed Sparkle appcast and updates, commits verified sources, pushes main + tag and publishes a GitHub release. The DMG appears in `dist/` after publication. Install the app once by opening the DMG and dragging the app to Applications.
+
+The watcher intentionally refuses unexpected repo/branch, uncommitted edits (except the matching initial watcher), stale local main, overwritten unmanaged files, non-increasing build/version, broken archive hashes and inconsistent release assets. If the repo already has a README with more than a generated heading, back it up/resolve the conflict before processing; it will not silently overwrite it.
+
+## Future releases
+
+```bash
+./watch-updates.sh --watch
+# Optional: run the release watcher as a login LaunchAgent.
+./watch-updates.sh --install-agent
+```
+
+Drop the next `CURL_MANAGER_RELEASE_vX.Y.Z.zip` into `updates/`. After publication, use curl-manager → Check for Updates. Sparkle checks periodically and verifies the signed feed and update. Installation waits until active downloads finish. This is independent of the AirPunch app and its Sparkle signing identity.
+
+Release ZIPs must be trusted: the watcher verifies their integrity but a manifest is not an independent code signature. A trusted local ZIP contains executable build code. Review unfamiliar releases before placing them in updates/.
+
+Useful commands:
+
+```bash
+./watch-updates.sh --status
+./watch-updates.sh --once --retry
+./watch-updates.sh --clean-failed
+./watch-updates.sh --uninstall-agent
+```
+
+A failed package and its build log are retained under `updates/` and `.curl-manager-release/jobs/`. Recovery never overwrites unrelated Git edits or already published assets.
+
+## Using the app
+
+Click **New transfer** (+), paste a command, pick the working folder and click Start. The session group is the hostname plus first directory in the URL. Multiple commands with the same group appear together; each command launches an independent process. The app remains running when the window closes; reopen it from the Dock. Quitting stops active transfers. Current terminal-window downloads are not imported automatically.
+
+Examples (replace the sample URLs):
+
+```bash
+curl -L -O 'https://example.org/assets/archive.zip'
+curl -L -o 'archive 2.zip' 'https://example.org/assets/archive2.zip'
+curl -L -C - -o 'archive 2.zip' 'https://example.org/assets/archive2.zip'
+curl -L --retry 3 --limit-rate 10M -o dataset.tar.gz 'https://example.org/data/dataset.tar.gz'
+```
+
+A command can use quoted arguments and backslash-newline continuation. Relative output and input paths are interpreted in the selected working folder. If no -o is given, use the URL filename. The UI shows the actual destination before launch. It will not overwrite an existing regular file on initial start unless `-C -` is explicitly requested; use a different filename for a fresh transfer. Do not resume a file unless it belongs to the same unchanged resource and the server supports range requests. Restart from zero requires confirmation.
+
+The 12 cURL meter fields show actual values from stderr, not estimated network statistics. On Disk is filesystem size. With unknown lengths the bar is indeterminate. In resumed downloads, the native meter represents the remaining range; the disk-size field shows accumulated bytes. Raw terminal output is available in the row menu.
+
+## Scope
+
+This release handles one HTTP(S) GET file per command, with commonly used cURL options for archive downloads. It supports -o, -O, -L, -C -, retry, speed limit, headers, cookies, referer, proxy and common connection options. It uses /usr/bin/curl even if the pasted command points at a Homebrew curl. It follows redirects, fails on HTTP errors, disables URL globbing and .curlrc, and forces the classic progress meter. The supported options are enumerated by the native parser. It does not run shell expressions, pipelines, arbitrary programs, multiple URLs per command, remote header filenames, upload/POST requests, --config, terminal-dependent prompts or curl's --parallel. The app can run multiple independent transfers concurrently instead.
+
+History (destination, group, query-free source label, status, progress) is saved in a private local file at `~/Library/Application Support/curl-manager/history.json`; full commands, headers, cookies and raw output remain only in RAM (though cURL's process arguments are visible to local process inspection). Host/path metadata may itself be sensitive. After a full quit, re-paste the command with -C - to resume rather than using a saved secret URL. Stop/resume/restart buttons work while the app is open. Clear history does not delete any downloaded files.
+
+No app-specific Apple passwords, download credentials, session history, or downloaded archives belong in the Git repo or public releases. Downloads should be placed outside this source repository.
+
+## Development only (no publishing)
+
+After source is extracted into an isolated development checkout, run:
+
+```bash
+app/scripts/build-release.sh --development --output "$HOME/Desktop/curl-manager-dev"
+```
+
+The development build is locally ad-hoc signed and not notarized; Sparkle is disabled in that build. The full release path includes Sparkle. The source package is not a prebuilt application.
+
+For future release generation, bump `app/Version.xcconfig` marketing version and build number, update `app/RELEASE_NOTES.md`, then run `python3 app/scripts/package-update.py --output /path/to/releases`.

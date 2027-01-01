@@ -1,0 +1,38 @@
+{
+  "build": 1,
+  "bundle_id": "com.sylwesterdigital.curl-manager",
+  "executables": [
+    "app/scripts/build-release.sh",
+    "watch-updates.sh"
+  ],
+  "files": {
+    "README.md": "9ad2c6c595d9e492965cdf089f1f4ce2dac956ea263c8467da76538522c55231",
+    "app/CurlManager.xcodeproj/project.pbxproj": "560d443a2e65735d53211f1390a3f986ec39d097b19abd7078a6c31576a924f1",
+    "app/CurlManager.xcodeproj/xcshareddata/xcschemes/CurlManager.xcscheme": "902dadc1321e049ef8aa03a7f086734ff24ae97af04cfc06721bfe9c85eb8296",
+    "app/CurlManager/CurlManager.entitlements": "97704a8960b4facceef54397a08fb5d0a456247c3627359215aa2a27df22656c",
+    "app/CurlManager/Info.plist": "f9e06d2849a969e05e4c4d71198bacc7489a08b51d9402922cd8318812ede952",
+    "app/CurlManager/Resources/CurlManager.icns": "af6de65edc6ec01802bfda635f9ea1b8ecefd1adacc64665df0b034eb611b73c",
+    "app/CurlManager/Sources/Core.swift": "a1a9c5eabeb30695e09eb362bbb4eb35e4ea076549f9527123ef1ae0b579f1d4",
+    "app/CurlManager/Sources/Dashboard.swift": "16a0b312b6b48a9ef0790606b69d663188be14523787c7a46efdedba2aa6aced",
+    "app/CurlManager/Sources/NativeSmokeTest.swift": "b9c0158501d010bc5ccbac44b86c45504578303b42312a98884848cba883bdee",
+    "app/CurlManager/Sources/Store.swift": "79bbc6e2f0fd458b66572b77251126d970423070b711604c9e62f3e3728ca111",
+    "app/CurlManager/Sources/main.swift": "dbb779e598ed5bdaa8ee9de13000f4adc0c42e99119c3d1a57687189141bde9a",
+    "app/README.md": "7843fdc80021e4434ba3b6bfb6ae219bfcad230c04fe540b32f0e90d7c7fd178",
+    "app/RELEASE_NOTES.md": "507312c671c1f862286115fa0ece7e43698f769806c23888bb75ddffd97b2ed6",
+    "app/Version.xcconfig": "e6d34fa8d5e11da4a0cc8753df56d34db0ee8f7bcb57c1cd838eeea36bc6ed9f",
+    "app/scripts/build-release.sh": "ca9d92ca8195e2dab357786bf107d4c7efacae5b3f9d149ca370a18c43719cc8",
+    "app/scripts/native-integration.py": "43f1df973d010ef055a2e0c032b91fa3c6c67f620efd84f273ec02c131fa40c9",
+    "app/scripts/package-update.py": "ab9c0cd43b2c94935aa2cb87a0a09cea35e87d9691328e2eff2500a87435209e",
+    "app/scripts/sparkle-release.py": "8ac118a37671e0a25d07336c566cb83752ee8c3f5d23759efd5e55b4b54d30e9",
+    "app/tests/test_failed_cleanup.py": "ab4e90c647a4e49cf091ecbc3dc1e9a7eb1999dfe181bc789395fe0372b3ebdd",
+    "app/tests/test_project.py": "e7cb27bd7b3a59469d75f73d965f9acbc5615d4a5451715d37565bddf417d546",
+    "app/tests/test_release_arch.py": "045bfa30a09019a64201258a22f56da79694fe7aa7f8aa1730001e3922cc0201",
+    "app/tests/test_sparkle_release.py": "b14b7cc5a769b32102a51724b3d4d89f6d302d9685cdaca9b617d1f29a9ac5fb",
+    "app/tests/test_watcher.py": "d7edd65828f56c6cadf0aebee2305fde6947551cb27cca1ca38cf75c90b53c7a",
+    "watch-updates.sh": "d2a076fd8d60cd7d5443b0dd754bfaaa717306cb2002973aa65266274a375a7f"
+  },
+  "format": 1,
+  "product": "CurlManager",
+  "repository": "sylwesterdigital/curl-manager",
+  "version": "0.1.0"
+}
